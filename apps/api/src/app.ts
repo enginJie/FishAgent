@@ -89,6 +89,8 @@ import { MemoryMarketRepository } from './market-repository.js';
 import { PostgresMarketRepository } from './market-postgres.js';
 import { MarketDealEvaluator } from './market-deal-evaluator.js';
 import { MarketMonitorWorker } from './market-monitor-worker.js';
+import { AccountProxyRuntime } from './market-proxy.js';
+import { XianyuMarketInquireAdapter, type MarketInquirePort } from './xianyu-market-inquire.js';
 import { XianyuMarketSearchAdapter, type MarketSearchPort } from './xianyu-market-search.js';
 import type { MarketAiEvalStatus, MarketItemStatus, MarketWatchRuleType } from './market-domain.js';
 
@@ -157,6 +159,7 @@ export interface CreateAppOptions {
   passwordRepository?: PasswordLoginRepository;
   notificationFetch?: typeof fetch;
   marketSearchPort?: MarketSearchPort;
+  marketInquirePort?: MarketInquirePort;
   marketModelClientResolver?: (adminId: string, accountId: string) => Promise<ModelClient | undefined>;
 }
 
@@ -513,7 +516,14 @@ export function createApp(config: AppConfig = loadConfig(), options: CreateAppOp
       void startXianyuListenerBestEffort(runtime, adminId, resolvedAccountId);
     },
   });
+  const marketRepository = store instanceof PostgresStore ? new PostgresMarketRepository(store.pool) : new MemoryMarketRepository();
+  const accountProxyRuntime = new AccountProxyRuntime(
+    (accountId) => marketRepository.getAccountProxyCiphertext(accountId),
+    config.credentialEncryptionKey || 'development-only-credential-key-change-me',
+    { allowPrivate: config.marketProxyAllowPrivate },
+  );
   xianyu = new XianyuMtopClient({
+    resolveFetch: async (_adminId, accountId) => accountProxyRuntime.resolveFetch(accountId),
     loadCredential: async (adminId, accountId) => store.getCredential(adminId, accountId),
     saveCookie: async (adminId, accountId, cookieHeader, metadata, expected) => {
       if (!expected?.id) throw new ServiceError(409, 'XIANYU_VERIFICATION_CREDENTIAL_CHANGED', '凭证已变化，请重试');
@@ -562,7 +572,6 @@ export function createApp(config: AppConfig = loadConfig(), options: CreateAppOp
   };
   const productPublisher = new ProductPublishService(xianyu, products, resolveAccountModelClient, productAudit);
   const productKnowledgeBase = new ProductKnowledgeBaseService(store, products, resolveAccountModelClient, productAudit);
-  const marketRepository = store instanceof PostgresStore ? new PostgresMarketRepository(store.pool) : new MemoryMarketRepository();
   const marketSearchPort = options.marketSearchPort ?? new XianyuMarketSearchAdapter(xianyu);
   const marketDealEvaluator = new MarketDealEvaluator(
     options.marketModelClientResolver ?? (async (adminId, accountId) => {
@@ -573,10 +582,6 @@ export function createApp(config: AppConfig = loadConfig(), options: CreateAppOp
       }
     }),
   );
-  market = new MarketService(marketRepository, store, marketSearchPort, marketDealEvaluator, notifications, products, undefined, { publicWebUrl: config.publicWebUrl });
-  const marketMonitorWorker = new MarketMonitorWorker(marketRepository, market, {
-    onError: (error) => console.error(JSON.stringify({ component: 'market-monitor-worker', event: 'poll_failed', error: error instanceof Error ? error.message : String(error) })),
-  });
   const xianyuItemDetail = new XianyuItemDetailService(store, xianyu, objectStorage, async (input) => {
     const auditId = createId();
     await store.recordAudit({ id: auditId, actorType: 'admin', actorId: input.actorId, action: input.action, targetRef: input.targetRef, requestId: input.requestId, traceId: input.traceId, payloadDigest: digestJson(input.payload), accountId: input.accountId, createdAt: new Date().toISOString() });
@@ -625,6 +630,17 @@ export function createApp(config: AppConfig = loadConfig(), options: CreateAppOp
     await store.enqueuePaymentEvent({ adminId, accountId, eventRef: event.externalMessageRef, orderNo: extractTrustedOrderNo(event.raw), buyerRef: event.senderRef, itemRef: event.itemRef, conversationRef: event.externalConversationRef, receivedAt: trustedPaymentOccurredAt(event), observedAt: new Date().toISOString() });
     void paymentEventWorker.pollOnce().catch((error) => console.error(JSON.stringify({ component: 'payment-event-worker', event: 'wake_failed', accountId, error: error instanceof Error ? error.message : String(error) })));
   }, async (adminId, accountId, source) => { await verificationRecoveryBridge?.publish({ adminId, accountId, source }); }, imOwnerClient, options.imClientFactory, tradeRoleResolver, config.autoReplyMaxMessageAgeSeconds * 1_000);
+  const marketInquirePort = options.marketInquirePort ?? new XianyuMarketInquireAdapter(store, xianyu, xianyuIm);
+  market = new MarketService(marketRepository, store, marketSearchPort, marketDealEvaluator, notifications, products, undefined, {
+    publicWebUrl: config.publicWebUrl,
+    inquirePort: marketInquirePort,
+    proxyRuntime: accountProxyRuntime,
+    encryptionKey: config.credentialEncryptionKey || 'development-only-credential-key-change-me',
+    allowPrivateProxy: config.marketProxyAllowPrivate,
+  });
+  const marketMonitorWorker = new MarketMonitorWorker(marketRepository, market, {
+    onError: (error) => console.error(JSON.stringify({ component: 'market-monitor-worker', event: 'poll_failed', error: error instanceof Error ? error.message : String(error) })),
+  });
   const imOwnerServer = imOwnerClient ? undefined : new XianyuImOwnerServer(imOwnerSecret, xianyuIm, store);
   const passwordOwner = options.verificationRecoveryOwner !== false && !imOwnerClient;
   const passwordLogin = new PasswordLoginService(store, auth, accounts, credentials,
@@ -717,6 +733,7 @@ export function createApp(config: AppConfig = loadConfig(), options: CreateAppOp
       await redisRealtime?.close();
       await verificationRecoveryBridge?.close();
       await xianyuIm.close();
+      await accountProxyRuntime.close();
       const close = (store as Store & { close?: () => Promise<void> }).close;
       if (close) await close.call(store);
     },
@@ -1131,6 +1148,7 @@ async function dispatch(runtime: AppRuntime, ctx: RequestContext, response: Serv
         accountId,
         allowMarketScan: ctx.body.allowMarketScan === undefined ? undefined : Boolean(ctx.body.allowMarketScan),
         clearCooldown: ctx.body.clearCooldown === true,
+        proxyUrl: ctx.body.proxyUrl === null ? null : ctx.body.proxyUrl === undefined ? undefined : String(ctx.body.proxyUrl),
         requestId: ctx.requestId,
         traceId: ctx.traceId,
       });
@@ -1276,6 +1294,30 @@ async function dispatch(runtime: AppRuntime, ctx: RequestContext, response: Serv
     const deal = await market.evaluateDeal(authContext.admin.id, decodeURIComponent(marketDealEvalMatch[1]), optionalString(ctx.body.customCriteria));
     return { statusCode: 200, body: success(ctx, { deal }).body };
   }
+  const marketDealInquireMatch = ctx.path.match(/^\/api\/v1\/market\/deals\/([^/]+)\/inquire$/);
+  if (marketDealInquireMatch && ctx.method === 'POST') {
+    const accountId = optionalString(ctx.body.accountId);
+    if (accountId) assertApiKeyAccountAllowed(authContext, accountId);
+    const result = await market.inquireDeal({
+      adminId: authContext.admin.id,
+      dealId: decodeURIComponent(marketDealInquireMatch[1]),
+      accountId,
+      message: optionalString(ctx.body.message),
+      triggerSource: authContext.authMethod === 'api_key' ? 'mcp_hermes' : 'manual_ui',
+      requestId: ctx.requestId,
+      traceId: ctx.traceId,
+    });
+    return { statusCode: 200, body: success(ctx, result).body };
+  }
+  if (ctx.path === '/api/v1/market/inquiries' && ctx.method === 'GET') {
+    const limit = ctx.query.limit === undefined ? undefined : Number(ctx.query.limit);
+    const items = await market.listInquireLogs(authContext.admin.id, {
+      ruleId: optionalString(ctx.query.ruleId),
+      dealEventId: optionalString(ctx.query.dealEventId),
+      limit: Number.isFinite(limit) ? limit : undefined,
+    });
+    return { statusCode: 200, body: success(ctx, { items }).body };
+  }
   const marketDealConvertMatch = ctx.path.match(/^\/api\/v1\/market\/deals\/([^/]+)\/convert-to-product-draft$/);
   if (marketDealConvertMatch && ctx.method === 'POST') {
     const targetAccountId = String(ctx.body.targetAccountId ?? ctx.body.accountId ?? '');
@@ -1284,6 +1326,8 @@ async function dispatch(runtime: AppRuntime, ctx: RequestContext, response: Serv
       adminId: authContext.admin.id,
       dealId: decodeURIComponent(marketDealConvertMatch[1]),
       targetAccountId,
+      priceMinor: ctx.body.priceMinor === undefined ? undefined : Number(ctx.body.priceMinor),
+      title: optionalString(ctx.body.title),
       requestId: ctx.requestId,
       traceId: ctx.traceId,
     });

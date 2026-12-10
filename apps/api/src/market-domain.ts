@@ -5,12 +5,34 @@ export type MarketDealEventKind = 'new_low_price' | 'price_drop' | 'below_benchm
 export type MarketAiEvalStatus = 'skipped' | 'passed' | 'rejected' | 'error';
 export type MarketDealActionStatus = 'filtered_out' | 'notified' | 'inquired' | 'inquire_failed' | 'dismissed' | 'converted_draft';
 export type MarketActionMode = 'notify_only' | 'notify_and_inquire';
+export type MarketInquireTriggerSource = 'auto_l2' | 'manual_ui' | 'mcp_hermes';
 
 export interface AccountMarketPolicy {
   accountId: string;
   allowMarketScan: boolean;
   marketCooldownUntil?: string;
   marketLastScanAt?: string;
+  hasProxy: boolean;
+  proxyMasked?: string;
+}
+
+export interface MarketInquireLogRecord {
+  id: string;
+  adminId: string;
+  accountId?: string;
+  ruleId?: string;
+  dealEventId?: string;
+  marketItemId?: string;
+  externalItemId: string;
+  sellerRef: string;
+  conversationId?: string;
+  externalConversationRef?: string;
+  triggerSource: MarketInquireTriggerSource;
+  messageText: string;
+  status: 'sent' | 'failed';
+  errorCode?: string;
+  errorMessage?: string;
+  createdAt: string;
 }
 
 export interface MarketWatchRuleRecord {
@@ -160,3 +182,6 @@ export interface MarketDealAiAssessment {
 export const MARKET_MIN_POLL_INTERVAL_SECONDS = 180;
 export const MARKET_DEFAULT_POLL_INTERVAL_SECONDS = 420;
 export const MARKET_MAX_DETAIL_FETCHES_PER_RUN = 5;
+export const MARKET_DEFAULT_INQUIRE_TEMPLATE = '你好，请问这件还在吗？成色和描述一致、无拆修无暗病的话我可以直接拍';
+export const MARKET_INQUIRE_SELLER_COOLDOWN_MS = 24 * 60 * 60 * 1000;
+export const MARKET_INQUIRE_DAILY_ACCOUNT_MAX = 20;

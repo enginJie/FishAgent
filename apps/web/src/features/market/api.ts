@@ -2,6 +2,7 @@ import type {
   AccountMarketPolicyVM,
   MarketBenchmarkVM,
   MarketDealVM,
+  MarketInquireLogVM,
   MarketItemVM,
   MarketPriceSnapshotVM,
   MarketRuleTypeVM,
@@ -34,7 +35,7 @@ function unwrap<T>(payload: T | ApiEnvelope<T>): T {
 
 export interface MarketApi {
   getAccountPolicy(accountId: string): Promise<{ policy: AccountMarketPolicyVM }>;
-  updateAccountPolicy(input: { accountId: string; allowMarketScan?: boolean; clearCooldown?: boolean }): Promise<{ policy: AccountMarketPolicyVM }>;
+  updateAccountPolicy(input: { accountId: string; allowMarketScan?: boolean; clearCooldown?: boolean; proxyUrl?: string | null }): Promise<{ policy: AccountMarketPolicyVM }>;
   listRules(): Promise<{ items: MarketWatchRuleVM[] }>;
   createRule(input: {
     monitorAccountId: string;
@@ -54,8 +55,11 @@ export interface MarketApi {
     aiFilterEnabled?: boolean;
     aiMinScore?: number;
     aiCustomCriteria?: string;
+    actionMode?: 'notify_only' | 'notify_and_inquire';
+    inquireTemplate?: string;
+    inquireMaxPerDay?: number;
   }): Promise<{ rule: MarketWatchRuleVM }>;
-  updateRule(input: { ruleId: string; enabled?: boolean; pollIntervalSeconds?: number; maxPriceMinor?: number | null }): Promise<{ rule: MarketWatchRuleVM }>;
+  updateRule(input: { ruleId: string; enabled?: boolean; pollIntervalSeconds?: number; maxPriceMinor?: number | null; actionMode?: 'notify_only' | 'notify_and_inquire'; inquireTemplate?: string | null; inquireMaxPerDay?: number }): Promise<{ rule: MarketWatchRuleVM }>;
   deleteRule(ruleId: string): Promise<{ deleted: true }>;
   runRuleNow(ruleId: string): Promise<{ summary: RunRuleSummaryVM }>;
   getBenchmark(ruleId: string): Promise<{ rule: MarketWatchRuleVM; benchmarks: MarketBenchmarkVM[] }>;
@@ -63,7 +67,9 @@ export interface MarketApi {
   getItemPriceHistory(itemId: string): Promise<{ item: MarketItemVM; snapshots: MarketPriceSnapshotVM[] }>;
   listDeals(ruleId?: string): Promise<{ items: MarketDealVM[] }>;
   evaluateDeal(dealId: string): Promise<{ deal: MarketDealVM }>;
-  convertDealToDraft(dealId: string, targetAccountId: string): Promise<{ deal: MarketDealVM; product: { id: string; title: string } }>;
+  inquireDeal(input: { dealId: string; accountId?: string; message?: string }): Promise<{ deal: MarketDealVM; inquireLog: MarketInquireLogVM; conversationId?: string }>;
+  listInquiries(query?: { ruleId?: string; limit?: number }): Promise<{ items: MarketInquireLogVM[] }>;
+  convertDealToDraft(dealId: string, targetAccountId: string, options?: { priceMinor?: number; title?: string }): Promise<{ deal: MarketDealVM; product: { id: string; title: string; priceMinor?: number } }>;
 }
 
 export function createMarketApi(transport: Transport): MarketApi {
@@ -114,9 +120,25 @@ export function createMarketApi(transport: Transport): MarketApi {
       if (!transport.post) throw new Error('MARKET_MUTATION_UNAVAILABLE');
       return unwrap(await transport.post(`/api/v1/market/deals/${encodeURIComponent(dealId)}/evaluate`, {}));
     },
-    async convertDealToDraft(dealId, targetAccountId) {
+    async inquireDeal(input) {
       if (!transport.post) throw new Error('MARKET_MUTATION_UNAVAILABLE');
-      return unwrap(await transport.post(`/api/v1/market/deals/${encodeURIComponent(dealId)}/convert-to-product-draft`, { targetAccountId }));
+      const { dealId, ...body } = input;
+      return unwrap(await transport.post(`/api/v1/market/deals/${encodeURIComponent(dealId)}/inquire`, body));
+    },
+    async listInquiries(query) {
+      const params = new URLSearchParams();
+      if (query?.ruleId) params.set('ruleId', query.ruleId);
+      if (query?.limit) params.set('limit', String(query.limit));
+      const qs = params.toString() ? `?${params.toString()}` : '';
+      return unwrap(await transport.get(`/api/v1/market/inquiries${qs}`));
+    },
+    async convertDealToDraft(dealId, targetAccountId, options) {
+      if (!transport.post) throw new Error('MARKET_MUTATION_UNAVAILABLE');
+      return unwrap(await transport.post(`/api/v1/market/deals/${encodeURIComponent(dealId)}/convert-to-product-draft`, {
+        targetAccountId,
+        ...(options?.priceMinor !== undefined ? { priceMinor: options.priceMinor } : {}),
+        ...(options?.title ? { title: options.title } : {}),
+      }));
     },
   };
 }
@@ -124,16 +146,34 @@ export function createMarketApi(transport: Transport): MarketApi {
 export function createMockMarketApi(): MarketApi {
   const policies = new Map<string, AccountMarketPolicyVM>();
   let rules: MarketWatchRuleVM[] = [];
+  const inquiries: MarketInquireLogVM[] = [];
   return {
     async getAccountPolicy(accountId) {
-      return { policy: policies.get(accountId) ?? { accountId, allowMarketScan: false } };
+      return { policy: policies.get(accountId) ?? { accountId, allowMarketScan: false, hasProxy: false } };
     },
     async updateAccountPolicy(input) {
-      const current = policies.get(input.accountId) ?? { accountId: input.accountId, allowMarketScan: false };
+      const current = policies.get(input.accountId) ?? { accountId: input.accountId, allowMarketScan: false, hasProxy: false };
+      let hasProxy = current.hasProxy;
+      let proxyMasked = current.proxyMasked;
+      if (input.proxyUrl !== undefined) {
+        const trimmed = input.proxyUrl?.trim() ?? '';
+        if (!trimmed) {
+          hasProxy = false;
+          proxyMasked = undefined;
+        } else {
+          const parsed = new URL(trimmed);
+          hasProxy = true;
+          proxyMasked = parsed.username || parsed.password
+            ? `${parsed.protocol}//***@${parsed.host}`
+            : `${parsed.protocol}//${parsed.host}`;
+        }
+      }
       const next: AccountMarketPolicyVM = {
         ...current,
         allowMarketScan: input.allowMarketScan ?? current.allowMarketScan,
         marketCooldownUntil: input.clearCooldown ? undefined : current.marketCooldownUntil,
+        hasProxy,
+        proxyMasked,
       };
       policies.set(input.accountId, next);
       return { policy: next };
@@ -164,7 +204,9 @@ export function createMockMarketApi(): MarketApi {
         aiFilterEnabled: input.aiFilterEnabled !== false,
         aiMinScore: input.aiMinScore ?? 70,
         aiCustomCriteria: input.aiCustomCriteria,
-        actionMode: 'notify_only',
+        actionMode: input.actionMode ?? 'notify_only',
+        inquireTemplate: input.inquireTemplate,
+        inquireMaxPerDay: input.inquireMaxPerDay ?? 3,
         nextRunAt: now,
         consecutiveFailures: 0,
         createdAt: now,
@@ -202,6 +244,40 @@ export function createMockMarketApi(): MarketApi {
     },
     async evaluateDeal() {
       throw new Error('NOT_FOUND');
+    },
+    async inquireDeal(input) {
+      const log: MarketInquireLogVM = {
+        id: crypto.randomUUID(),
+        accountId: input.accountId,
+        dealEventId: input.dealId,
+        externalItemId: 'mock-item-1',
+        sellerRef: 'mock-seller-1',
+        conversationId: crypto.randomUUID(),
+        triggerSource: 'manual_ui',
+        messageText: input.message ?? '你好，请问还在吗？',
+        status: 'sent',
+        createdAt: new Date().toISOString(),
+      };
+      inquiries.unshift(log);
+      return {
+        deal: {
+          id: input.dealId,
+          ruleId: rules[0]?.id ?? 'mock-rule',
+          marketItemId: 'mock-item-id',
+          eventKind: 'new_low_price',
+          priceMinor: 280000,
+          aiStatus: 'passed',
+          aiRiskFlags: [],
+          actionStatus: 'inquired',
+          inquiredConversationId: log.conversationId,
+          createdAt: log.createdAt,
+        },
+        inquireLog: log,
+        conversationId: log.conversationId,
+      };
+    },
+    async listInquiries() {
+      return { items: inquiries };
     },
     async convertDealToDraft() {
       throw new Error('NOT_FOUND');

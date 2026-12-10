@@ -226,7 +226,42 @@
   font-size: 12px;
 }
 
+.market-proxy-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 12px;
+  align-items: end;
+}
+
+.market-proxy-actions {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.market-inline-drawer {
+  margin-top: 10px;
+  padding: 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--surface-subtle, #f8fafc);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.market-inline-note {
+  margin: 0;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.danger-text {
+  color: #b91c1c;
+}
+
 @media (max-width: 900px) {
+  .market-proxy-row,
   .market-history-layout,
   .market-bench-grid,
   .market-deal-grid {

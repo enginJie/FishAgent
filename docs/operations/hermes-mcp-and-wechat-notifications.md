@@ -72,6 +72,7 @@ mcp_servers:
 | 选品与行情监控 | `market_search_items` / `market_list_rules` / `market_get_item_history` / `market_get_benchmark` / `market_list_deals` / `market_evaluate_item` | `market:read` | 低频即席搜索、历史价、行情中位价与 AI 验货评估 |
 | | `market_upsert_rule` / `market_run_rule_now` | `market:write` | 强制 ≥180s 低频节律与账号授权门禁 |
 | | `market_delete_rule` | `market:write` | **必须显式传 `confirmed: true`**，否则拒绝执行 |
+| | `market_inquire_deal` | `market:engage` | **必须显式传 `confirmed: true`**；先锁 `trade_role=buyer` 防卖家 AI 误触发，受 24h 卖家冷却与日限额保护 |
 | Workspace | `workspace_start_run` / `workspace_resolve_confirmation` | `workspace:run` | `confirm` 决策必须 `confirmed: true` |
 
 ### 个人微信对话示例（Hermes）
@@ -80,6 +81,7 @@ mcp_servers:
 - *“新增一条闲鱼监控：搜 Mac mini M4，排除定金和空盒，高于 2000 低于 3200，开启个人卖家与 AI 避坑筛选”* → 调用 `market_upsert_rule`
 - *“帮我评估这个闲鱼链接是不是真低价：https://www.goofish.com/item?id=8123456789”* → 调用 `market_evaluate_item`
 - *“看看刚推送的低价商品历史价格轨迹”* → 调用 `market_list_deals` + `market_get_item_history`
+- *“帮我给 #deal 卖家发一句：在吗？成色和描述一致无拆修的话我直接拍”* → Hermes 二次确认后传 `confirmed: true` 调用 `market_inquire_deal`
 
-> **低频搜品安全提示**：使用选品监控前需在 **市场选品监控** 页面为指定闲鱼账号显式开启「允许低频市场搜品」。系统默认每轮间隔 420 秒（±25% 抖动）、23:30–08:00 自动降频 3.5 倍、每轮仅扫描第 1 页且最多拉取 5 条详情；遇到滑块/验证码/限流信号会立即进入阶梯冷却并向微工作台推送高优告警。
+> **低频搜品与代理安全提示**：使用选品监控前需在 **选品与盯盘** 页面为指定闲鱼账号显式开启「允许低频市场搜品」，并可按需为该账号配置加密 HTTP/HTTPS 代理 IP（凭据 AES-GCM 加密落库、接口仅脱敏回显；若需使用本机/局域网代理，请在服务端配置 `MARKET_PROXY_ALLOW_PRIVATE=true`）。系统默认每轮间隔 420 秒（±25% 抖动）、23:30–08:00 自动降频 3.5 倍、每轮仅扫描第 1 页且最多拉取 5 条详情；遇到滑块/验证码/限流信号会立即进入阶梯冷却并向微工作台推送高优告警。
 > **权限安全提示**：API Key 无法访问凭据、模型密钥、邀请码或 API Key 自身管理接口（均返回 `403 SESSION_AUTH_REQUIRED`）；当用户的邀请码被禁用或到期时，对应 API Key 同步实时失效。

@@ -93,7 +93,8 @@
     "test:open-api-notifications": "node --import tsx --test scripts/api-keys-and-notifications.test.ts",
     "test:open-api-notifications:postgres": "node --import tsx --test scripts/api-keys-and-notifications-postgres.test.ts",
     "test:mcp": "node --import tsx --test scripts/mcp-server.test.ts",
-    "test:market": "node --import tsx --test scripts/market-intelligence.test.ts",
+    "test:market": "node --import tsx --test scripts/market-intelligence.test.ts scripts/market-inquire-and-proxy.test.ts",
+    "test:market:vs4": "node --import tsx --test scripts/market-inquire-and-proxy.test.ts",
     "test:market:postgres": "node --import tsx --test scripts/market-intelligence-postgres.test.ts"
   },
   "dependencies": {
@@ -104,6 +105,7 @@
     "pg": "^8.16.3",
     "qrcode": "^1.5.4",
     "re2-wasm": "^1.0.2",
+    "undici": "^8.14.1",
     "ws": "^8.21.3",
     "zod": "^4.6.7"
   },

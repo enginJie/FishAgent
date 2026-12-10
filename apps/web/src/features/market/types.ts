@@ -6,6 +6,24 @@ export interface AccountMarketPolicyVM {
   allowMarketScan: boolean;
   marketCooldownUntil?: string;
   marketLastScanAt?: string;
+  hasProxy: boolean;
+  proxyMasked?: string;
+}
+
+export interface MarketInquireLogVM {
+  id: string;
+  accountId?: string;
+  ruleId?: string;
+  dealEventId?: string;
+  externalItemId: string;
+  sellerRef: string;
+  conversationId?: string;
+  triggerSource: 'auto_l2' | 'manual_ui' | 'mcp_hermes';
+  messageText: string;
+  status: 'sent' | 'failed';
+  errorCode?: string;
+  errorMessage?: string;
+  createdAt: string;
 }
 
 export interface MarketWatchRuleVM {
@@ -30,6 +48,8 @@ export interface MarketWatchRuleVM {
   aiMinScore: number;
   aiCustomCriteria?: string;
   actionMode: 'notify_only' | 'notify_and_inquire';
+  inquireTemplate?: string;
+  inquireMaxPerDay?: number;
   nextRunAt: string;
   lastRunAt?: string;
   lastStatus?: string;
@@ -107,6 +127,7 @@ export interface MarketDealVM {
   aiRiskFlags: string[];
   aiSummary?: string;
   actionStatus: 'filtered_out' | 'notified' | 'inquired' | 'inquire_failed' | 'dismissed' | 'converted_draft';
+  inquiredConversationId?: string;
   convertedProductId?: string;
   createdAt: string;
 }
@@ -119,6 +140,7 @@ export interface RunRuleSummaryVM {
   detailsFetched: number;
   dealsCreated: number;
   notifiedCount: number;
+  inquiredCount?: number;
   error?: string;
   nextRunAt: string;
 }

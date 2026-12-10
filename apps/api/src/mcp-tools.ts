@@ -34,13 +34,14 @@ export interface FishAgentMcpBackend {
   resolveWorkspaceConfirmation(input: { runId: string; decision: 'confirm' | 'cancel'; expectedVersion: number }): Promise<unknown>;
   marketSearchItems(input: { accountId: string; keyword: string; minPriceYuan?: number; maxPriceYuan?: number; excludeKeywords?: string[]; limit?: number }): Promise<unknown>;
   marketListRules(input: { enabled?: boolean }): Promise<unknown>;
-  marketUpsertRule(input: { ruleId?: string; monitorAccountId?: string; name?: string; ruleType?: 'keyword_search' | 'item_watch'; queryKeyword?: string; targetItemId?: string; excludeKeywords?: string[]; minPriceYuan?: number; maxPriceYuan?: number; discountThresholdPct?: number; cityFilter?: string; freeShippingOnly?: boolean; personalSellerOnly?: boolean; pollIntervalSeconds?: number; aiFilterEnabled?: boolean; aiMinScore?: number; aiCustomCriteria?: string; enabled?: boolean }): Promise<unknown>;
+  marketUpsertRule(input: { ruleId?: string; monitorAccountId?: string; name?: string; ruleType?: 'keyword_search' | 'item_watch'; queryKeyword?: string; targetItemId?: string; excludeKeywords?: string[]; minPriceYuan?: number; maxPriceYuan?: number; discountThresholdPct?: number; cityFilter?: string; freeShippingOnly?: boolean; personalSellerOnly?: boolean; pollIntervalSeconds?: number; aiFilterEnabled?: boolean; aiMinScore?: number; aiCustomCriteria?: string; actionMode?: 'notify_only' | 'notify_and_inquire'; inquireTemplate?: string; inquireMaxPerDay?: number; enabled?: boolean }): Promise<unknown>;
   marketDeleteRule(input: { ruleId: string }): Promise<unknown>;
   marketRunRuleNow(input: { ruleId: string }): Promise<unknown>;
   marketGetItemHistory(input: { itemIdOrExternalId: string; limit?: number }): Promise<unknown>;
   marketGetBenchmark(input: { ruleId: string }): Promise<unknown>;
   marketListDeals(input: { ruleId?: string; aiStatus?: string; limit?: number; since?: string }): Promise<unknown>;
   marketEvaluateItem(input: { externalItemId: string; accountId: string; customCriteria?: string }): Promise<unknown>;
+  marketInquireDeal(input: { dealId: string; accountId?: string; message?: string }): Promise<unknown>;
   authorize(meta: McpToolCallMeta): Promise<void>;
   audit?(meta: McpToolCallMeta, args: Record<string, unknown>, ok: boolean, errorCode?: string): Promise<void>;
 }
@@ -389,6 +390,9 @@ export function registerFishAgentMcpTools(server: McpServer, backend: FishAgentM
         aiFilterEnabled: z.boolean().optional(),
         aiMinScore: z.number().int().min(0).max(100).optional(),
         aiCustomCriteria: z.string().max(500).optional().describe('自定义 AI 验货偏好，如“必须国行无拆修带原盒”'),
+        actionMode: z.enum(['notify_only', 'notify_and_inquire']).optional().describe('notify_only 仅推送，notify_and_inquire 命中后自动买方首句问询'),
+        inquireTemplate: z.string().max(300).optional().describe('L2 自动问询话术模板，支持 {{title}} 和 {{price}}'),
+        inquireMaxPerDay: z.number().int().min(0).max(20).optional().describe('单规则 24 小时自动询盘上限（0-20）'),
         enabled: z.boolean().optional(),
       },
     },
@@ -477,6 +481,26 @@ export function registerFishAgentMcpTools(server: McpServer, backend: FishAgentM
       },
     },
     async (args) => runTool(backend, { toolName: 'market_evaluate_item', requiredScope: 'market:read' }, args, () => backend.marketEvaluateItem(args)),
+  );
+
+  server.registerTool(
+    'market_inquire_deal',
+    {
+      title: '向低价卖家发起高意向买方首条咨询（需人工确认）',
+      description: '对命中的捡漏/降价事件向卖家发送首条买方咨询。强制在发消息前将本地会话锁定为 trade_role=buyer（避免误触发卖家 AI 自动回复），并校验 24 小时同卖家冷却与每日安全限额。必须先向用户确认并传 confirmed=true。',
+      inputSchema: {
+        dealId: z.string().uuid().describe('捡漏事件 dealId'),
+        accountId: z.string().uuid().optional().describe('可选：覆盖发送咨询使用的闲鱼账号 ID'),
+        message: z.string().min(2).max(300).optional().describe('可选：发送给卖家的买方首句，留空则使用规则模板或默认问询话术'),
+        confirmed: z.boolean().describe('必须显式为 true，表示用户已确认向卖家发送买方消息'),
+      },
+    },
+    async (args) => runTool(backend, { toolName: 'market_inquire_deal', requiredScope: 'market:engage' }, args, async () => {
+      if (args.confirmed !== true) {
+        throw new ServiceError(409, 'CONFIRMATION_REQUIRED', '向外部卖家发送买方问询属于对外发送操作，必须先向用户确认并传入 confirmed=true');
+      }
+      return backend.marketInquireDeal({ dealId: args.dealId, accountId: args.accountId, message: args.message });
+    }),
   );
 }
 
@@ -737,6 +761,9 @@ export function createDirectMcpBackend(runtime: AppRuntime, authContext: AuthCon
           aiFilterEnabled: input.aiFilterEnabled,
           aiMinScore: input.aiMinScore,
           aiCustomCriteria: input.aiCustomCriteria,
+          actionMode: input.actionMode,
+          inquireTemplate: input.inquireTemplate,
+          inquireMaxPerDay: input.inquireMaxPerDay,
           requestId,
           traceId,
         });
@@ -764,6 +791,9 @@ export function createDirectMcpBackend(runtime: AppRuntime, authContext: AuthCon
         aiFilterEnabled: input.aiFilterEnabled,
         aiMinScore: input.aiMinScore,
         aiCustomCriteria: input.aiCustomCriteria,
+        actionMode: input.actionMode,
+        inquireTemplate: input.inquireTemplate,
+        inquireMaxPerDay: input.inquireMaxPerDay,
         requestId,
         traceId,
       });
@@ -805,6 +835,19 @@ export function createDirectMcpBackend(runtime: AppRuntime, authContext: AuthCon
         externalItemId: input.externalItemId,
         accountId: input.accountId,
         customCriteria: input.customCriteria,
+      });
+    },
+
+    async marketInquireDeal(input) {
+      if (input.accountId) assertApiKeyAccountAllowed(authContext, input.accountId);
+      return runtime.market.inquireDeal({
+        adminId,
+        dealId: input.dealId,
+        accountId: input.accountId,
+        message: input.message,
+        triggerSource: 'mcp_hermes',
+        requestId,
+        traceId,
       });
     },
   };
@@ -929,6 +972,9 @@ export function createHttpProxyMcpBackend(options: {
         aiFilterEnabled: input.aiFilterEnabled,
         aiMinScore: input.aiMinScore,
         aiCustomCriteria: input.aiCustomCriteria,
+        actionMode: input.actionMode,
+        inquireTemplate: input.inquireTemplate,
+        inquireMaxPerDay: input.inquireMaxPerDay,
         enabled: input.enabled,
       };
       return input.ruleId
@@ -943,6 +989,10 @@ export function createHttpProxyMcpBackend(options: {
     marketEvaluateItem: (input) => apiCall('POST', `/api/v1/market/items/${encodeURIComponent(input.externalItemId)}/evaluate`, {
       accountId: input.accountId,
       customCriteria: input.customCriteria,
+    }),
+    marketInquireDeal: (input) => apiCall('POST', `/api/v1/market/deals/${encodeURIComponent(input.dealId)}/inquire`, {
+      accountId: input.accountId,
+      message: input.message,
     }),
   };
 }

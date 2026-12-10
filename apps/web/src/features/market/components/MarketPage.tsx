@@ -9,6 +9,7 @@ import type {
   AccountMarketPolicyVM,
   MarketBenchmarkVM,
   MarketDealVM,
+  MarketInquireLogVM,
   MarketItemVM,
   MarketPriceSnapshotVM,
   MarketRuleTypeVM,
@@ -41,9 +42,19 @@ export function MarketPage({ api }: { api: MarketApi }) {
   const [policy, setPolicy] = useState<AccountMarketPolicyVM | null>(null);
   const [rules, setRules] = useState<MarketWatchRuleVM[]>([]);
   const [deals, setDeals] = useState<MarketDealVM[]>([]);
+  const [inquiries, setInquiries] = useState<MarketInquireLogVM[]>([]);
   const [items, setItems] = useState<MarketItemVM[]>([]);
   const [selectedHistory, setSelectedHistory] = useState<{ item: MarketItemVM; snapshots: MarketPriceSnapshotVM[] } | null>(null);
   const [selectedBenchmark, setSelectedBenchmark] = useState<{ rule: MarketWatchRuleVM; benchmarks: MarketBenchmarkVM[] } | null>(null);
+
+  // Account proxy configuration (write-only, never echoes credentials)
+  const [proxyEditorOpen, setProxyEditorOpen] = useState(false);
+  const [proxyInput, setProxyInput] = useState('');
+
+  // Inline deal action composer (mutually exclusive: either inquire or draft-pricing)
+  const [activeDealAction, setActiveDealAction] = useState<{ dealId: string; mode: 'inquire' | 'draft' } | null>(null);
+  const [inquireDraftMessage, setInquireDraftMessage] = useState('你好，请问这件还在吗？成色和描述一致、无拆修无暗病的话我可以直接拍');
+  const [draftResaleYuan, setDraftResaleYuan] = useState('');
 
   // Rule creation form state (low-frequency safe defaults)
   const [ruleType, setRuleType] = useState<MarketRuleTypeVM>('keyword_search');
@@ -58,6 +69,9 @@ export function MarketPage({ api }: { api: MarketApi }) {
   const [aiFilterEnabled, setAiFilterEnabled] = useState(true);
   const [aiMinScore, setAiMinScore] = useState('70');
   const [aiCustomCriteria, setAiCustomCriteria] = useState('');
+  const [actionMode, setActionMode] = useState<'notify_only' | 'notify_and_inquire'>('notify_only');
+  const [inquireMaxPerDay, setInquireMaxPerDay] = useState('3');
+  const [inquireTemplate, setInquireTemplate] = useState('你好，请问这件还在吗？成色和描述一致、无拆修无暗病的话我可以直接拍');
   const [creating, setCreating] = useState(false);
 
   const activeAccountId = currentAccountId || (accounts.length === 1 ? accounts[0]?.id ?? '' : '');
@@ -67,15 +81,17 @@ export function MarketPage({ api }: { api: MarketApi }) {
     setLoading(true);
     setError(null);
     try {
-      const [rulesRes, dealsRes, itemsRes, policyRes] = await Promise.all([
+      const [rulesRes, dealsRes, itemsRes, inquiriesRes, policyRes] = await Promise.all([
         api.listRules(),
         api.listDeals(),
         api.listItems(),
+        api.listInquiries({ limit: 30 }),
         activeAccountId ? api.getAccountPolicy(activeAccountId) : Promise.resolve({ policy: null }),
       ]);
       setRules(rulesRes.items);
       setDeals(dealsRes.items);
       setItems(itemsRes.items);
+      setInquiries(inquiriesRes.items);
       setPolicy(policyRes.policy);
     } catch (err) {
       setError(err instanceof Error ? err.message : '加载选品监控数据失败');
@@ -116,6 +132,25 @@ export function MarketPage({ api }: { api: MarketApi }) {
     }
   }
 
+  async function saveAccountProxy(clear = false) {
+    if (!activeAccountId) return;
+    setBusyId('proxy');
+    try {
+      const res = await api.updateAccountPolicy({
+        accountId: activeAccountId,
+        proxyUrl: clear ? null : proxyInput.trim(),
+      });
+      setPolicy(res.policy);
+      setProxyInput('');
+      setProxyEditorOpen(false);
+      showToast({ id: 'market-toast', tone: 'success', message: clear ? '已清除当前账号的代理配置，恢复直连' : `代理已加密保存（${res.policy.proxyMasked ?? '已配置'}）` });
+    } catch (err) {
+      showToast({ id: 'market-toast', tone: 'error', message: err instanceof Error ? err.message : '保存账号代理失败' });
+    } finally {
+      setBusyId(null);
+    }
+  }
+
   async function handleCreateRule(event: FormEvent) {
     event.preventDefault();
     if (!activeAccountId) {
@@ -147,6 +182,9 @@ export function MarketPage({ api }: { api: MarketApi }) {
         aiFilterEnabled,
         aiMinScore: Math.trunc(Number(aiMinScore) || 70),
         aiCustomCriteria: aiCustomCriteria.trim() || undefined,
+        actionMode,
+        inquireTemplate: actionMode === 'notify_and_inquire' ? inquireTemplate.trim() || undefined : undefined,
+        inquireMaxPerDay: actionMode === 'notify_and_inquire' ? Math.max(1, Math.min(20, Math.trunc(Number(inquireMaxPerDay) || 3))) : 0,
       });
       setName('');
       setQueryKeyword('');
@@ -232,12 +270,53 @@ export function MarketPage({ api }: { api: MarketApi }) {
     }
   }
 
-  async function handleConvertDraft(deal: MarketDealVM) {
-    if (!activeAccountId) return;
+  function openDealInquire(deal: MarketDealVM) {
+    setInquireDraftMessage('你好，请问这件还在吗？成色和描述一致、无拆修无暗病的话我可以直接拍');
+    setActiveDealAction({ dealId: deal.id, mode: 'inquire' });
+  }
+
+  function openDealDraft(deal: MarketDealVM) {
+    const suggestedMinor = deal.benchmarkMedianMinor && deal.benchmarkMedianMinor > deal.priceMinor
+      ? deal.benchmarkMedianMinor
+      : deal.priceMinor;
+    setDraftResaleYuan((suggestedMinor / 100).toFixed(0));
+    setActiveDealAction({ dealId: deal.id, mode: 'draft' });
+  }
+
+  async function handleInquireDeal(deal: MarketDealVM) {
+    if (!activeAccountId) {
+      showToast({ id: 'market-toast', tone: 'error', message: '请先在顶部选择用于发送买方问询的闲鱼账号' });
+      return;
+    }
     setBusyId(deal.id);
     try {
-      const { product } = await api.convertDealToDraft(deal.id, activeAccountId);
-      showToast({ id: 'market-toast', tone: 'success', message: `已转为商品草稿「${product.title}」，可前往商品管理优化文案并发布` });
+      await api.inquireDeal({
+        dealId: deal.id,
+        accountId: activeAccountId,
+        message: inquireDraftMessage.trim() || undefined,
+      });
+      setActiveDealAction(null);
+      showToast({ id: 'market-toast', tone: 'success', message: '已发送买方首条问询（会话已强锁为 trade_role=buyer，不会触发卖家 AI 回复）' });
+      await refreshAll();
+    } catch (err) {
+      showToast({ id: 'market-toast', tone: 'error', message: err instanceof Error ? err.message : '发送买方问询失败' });
+    } finally {
+      setBusyId(null);
+    }
+  }
+
+  async function handleConvertDraft(deal: MarketDealVM) {
+    if (!activeAccountId) {
+      showToast({ id: 'market-toast', tone: 'error', message: '请先在顶部选择目标上架账号' });
+      return;
+    }
+    setBusyId(deal.id);
+    try {
+      const parsedYuan = draftResaleYuan.trim() ? Number(draftResaleYuan) : Number.NaN;
+      const priceMinor = Number.isFinite(parsedYuan) && parsedYuan >= 0 ? Math.round(parsedYuan * 100) : undefined;
+      const { product } = await api.convertDealToDraft(deal.id, activeAccountId, { priceMinor });
+      setActiveDealAction(null);
+      showToast({ id: 'market-toast', tone: 'success', message: `已按 ${formatYuan(product.priceMinor ?? priceMinor)} 转为商品草稿「${product.title}」` });
       await refreshAll();
     } catch (err) {
       showToast({ id: 'market-toast', tone: 'error', message: err instanceof Error ? err.message : '转为商品草稿失败' });
@@ -271,17 +350,54 @@ export function MarketPage({ api }: { api: MarketApi }) {
             />
           )}
           {activeAccountId && (
-            <Button
-              variant={policy?.allowMarketScan ? 'ghost' : 'primary'}
-              type="button"
-              disabled={busyId === 'policy'}
-              onClick={() => void toggleAccountScan(!policy?.allowMarketScan)}
-            >
-              {policy?.allowMarketScan ? '巡检许可：已开启' : '开启当前账号低频巡检'}
-            </Button>
+            <>
+              <Button
+                variant={policy?.allowMarketScan ? 'ghost' : 'primary'}
+                type="button"
+                disabled={busyId === 'policy'}
+                onClick={() => void toggleAccountScan(!policy?.allowMarketScan)}
+              >
+                {policy?.allowMarketScan ? '巡检许可：已开启' : '开启当前账号低频巡检'}
+              </Button>
+              <Button
+                variant="ghost"
+                type="button"
+                disabled={busyId === 'proxy'}
+                onClick={() => setProxyEditorOpen((prev) => !prev)}
+              >
+                {policy?.hasProxy ? `代理：${policy.proxyMasked ?? '已配置'}` : '配置账号代理 IP（可选）'}
+              </Button>
+            </>
           )}
         </div>
       </article>
+
+      {proxyEditorOpen && activeAccountId && (
+        <article className="card panel market-proxy-card" data-market-proxy-panel>
+          <div className="panel-head">
+            <div>
+              <h2>账号级独立代理 IP（可选）</h2>
+              <p>代理账号密码采用 AES-GCM 加密落库，保存后接口与页面仅展示脱敏地址。留空不配置时默认直连。</p>
+            </div>
+            <Button variant="ghost" type="button" onClick={() => setProxyEditorOpen(false)}>收起</Button>
+          </div>
+          <div className="market-proxy-row">
+            <InputField
+              label="HTTP / HTTPS 代理地址"
+              type="password"
+              value={proxyInput}
+              onChange={(event) => setProxyInput(event.target.value)}
+              placeholder="http://user:pass@proxy.example.com:8080"
+            />
+            <div className="market-proxy-actions">
+              <Button variant="primary" type="button" disabled={busyId === 'proxy' || !proxyInput.trim()} onClick={() => void saveAccountProxy(false)}>加密保存代理</Button>
+              {policy?.hasProxy && (
+                <Button variant="danger" type="button" disabled={busyId === 'proxy'} onClick={() => void saveAccountProxy(true)}>清除代理</Button>
+              )}
+            </div>
+          </div>
+        </article>
+      )}
 
       {inCooldown && policy?.marketCooldownUntil && (
         <article className="card panel market-cooldown-banner" role="alert">
@@ -334,6 +450,21 @@ export function MarketPage({ api }: { api: MarketApi }) {
                 <InputField label="AI 最低推荐分 (0-100)" type="number" min={0} max={100} value={aiMinScore} onChange={(event) => setAiMinScore(event.target.value)} />
                 <InputField fieldClassName="full" label="排除词（逗号分隔）" value={excludeText} onChange={(event) => setExcludeText(event.target.value)} />
                 <InputField fieldClassName="full" label="自定义 AI 验货偏好（可选）" value={aiCustomCriteria} onChange={(event) => setAiCustomCriteria(event.target.value)} placeholder="如：必须国行在保、无拆修、带原装盒" />
+                <SelectField
+                  label="命中后执行级别"
+                  value={actionMode}
+                  onChange={(event) => setActionMode(event.target.value as 'notify_only' | 'notify_and_inquire')}
+                  options={[
+                    { value: 'notify_only', label: 'L1：仅微信通知（默认最稳）' },
+                    { value: 'notify_and_inquire', label: 'L2：通知 + 自动买方首句问询（强锁 buyer 角色）' },
+                  ]}
+                />
+                {actionMode === 'notify_and_inquire' && (
+                  <>
+                    <InputField label="L2 每日自动问询上限（1-20）" type="number" min={1} max={20} value={inquireMaxPerDay} onChange={(event) => setInquireMaxPerDay(event.target.value)} />
+                    <InputField fieldClassName="full" label="L2 买方问询话术（支持 {{title}} / {{price}}）" value={inquireTemplate} onChange={(event) => setInquireTemplate(event.target.value)} />
+                  </>
+                )}
                 <label className="settings-checkbox full">
                   <input type="checkbox" checked={aiFilterEnabled} onChange={(event) => setAiFilterEnabled(event.target.checked)} />
                   启用多模态 AI 伪低价过滤（自动识别定金、空盒、配件、暗病与引流帖后再推送微信）
@@ -388,36 +519,111 @@ export function MarketPage({ api }: { api: MarketApi }) {
       )}
 
       {tab === 'deals' && (
-        <div className="market-deal-grid">
-          {deals.length === 0 ? (
-            <article className="card panel"><div className="settings-state empty"><strong>暂无命中捡漏或降价记录</strong><span>规则巡检命中符合条件的低价商品后，会同步展示在这里并秒推微信微工作台与 Hermes。</span></div></article>
-          ) : (
-            deals.map((deal) => (
-              <article key={deal.id} className="card panel market-deal-card" data-market-deal-card={deal.id}>
-                {deal.item?.imageUrls[0] && <img className="market-deal-thumb" src={deal.item.imageUrls[0]} alt={deal.item.title} />}
-                <div className="market-deal-body">
-                  <div className="credential-title">
-                    <strong>{deal.item?.title ?? deal.marketItemId}</strong>
-                    {deal.discountPct !== undefined && deal.discountPct > 0 && <span className="status-pill ok">-{Math.round(deal.discountPct)}%</span>}
-                    {deal.aiScore !== undefined && <span className={`status-pill ${deal.aiStatus === 'passed' ? 'info' : 'warn'}`}>AI {deal.aiScore}分</span>}
-                  </div>
-                  <div className="market-price-row">
-                    <span className="market-price-now">{formatYuan(deal.priceMinor)}</span>
-                    {deal.benchmarkMedianMinor && <span className="market-price-ref">近7日中位价 {formatYuan(deal.benchmarkMedianMinor)}</span>}
-                    {deal.aiCondition && <span className="status-pill info">{deal.aiCondition}</span>}
-                  </div>
-                  {deal.aiSummary && <p className="market-ai-summary">{deal.aiSummary}</p>}
-                  {deal.aiRiskFlags.length > 0 && <div className="ext-tag-row">{deal.aiRiskFlags.map((flag) => <span key={flag} className="status-pill warn">{flag}</span>)}</div>}
-                  <div className="market-deal-actions">
-                    {deal.item?.itemUrl && <a className="btn btn-primary" href={deal.item.itemUrl} target="_blank" rel="noreferrer">直达闲鱼</a>}
-                    <Button variant="ghost" type="button" onClick={() => void openHistory(deal.marketItemId)}>历史价走势</Button>
-                    <Button variant="ghost" type="button" disabled={busyId === deal.id || Boolean(deal.convertedProductId)} onClick={() => void handleConvertDraft(deal)}>
-                      {deal.convertedProductId ? '已转商品草稿' : '一键转卖草稿'}
-                    </Button>
-                  </div>
+        <div className="market-stack">
+          <div className="market-deal-grid">
+            {deals.length === 0 ? (
+              <article className="card panel"><div className="settings-state empty"><strong>暂无命中捡漏或降价记录</strong><span>规则巡检命中符合条件的低价商品后，会同步展示在这里并秒推微信微工作台与 Hermes。</span></div></article>
+            ) : (
+              deals.map((deal) => {
+                const isInquiring = activeDealAction?.dealId === deal.id && activeDealAction.mode === 'inquire';
+                const isDrafting = activeDealAction?.dealId === deal.id && activeDealAction.mode === 'draft';
+                return (
+                  <article key={deal.id} className="card panel market-deal-card" data-market-deal-card={deal.id}>
+                    {deal.item?.imageUrls[0] && <img className="market-deal-thumb" src={deal.item.imageUrls[0]} alt={deal.item.title} />}
+                    <div className="market-deal-body">
+                      <div className="credential-title">
+                        <strong>{deal.item?.title ?? deal.marketItemId}</strong>
+                        {deal.discountPct !== undefined && deal.discountPct > 0 && <span className="status-pill ok">-{Math.round(deal.discountPct)}%</span>}
+                        {deal.aiScore !== undefined && <span className={`status-pill ${deal.aiStatus === 'passed' ? 'info' : 'warn'}`}>AI {deal.aiScore}分</span>}
+                        {deal.actionStatus === 'inquired' && <span className="status-pill ok">已买方问询</span>}
+                      </div>
+                      <div className="market-price-row">
+                        <span className="market-price-now">{formatYuan(deal.priceMinor)}</span>
+                        {deal.benchmarkMedianMinor && <span className="market-price-ref">近7日中位价 {formatYuan(deal.benchmarkMedianMinor)}</span>}
+                        {deal.aiCondition && <span className="status-pill info">{deal.aiCondition}</span>}
+                      </div>
+                      {deal.aiSummary && <p className="market-ai-summary">{deal.aiSummary}</p>}
+                      {deal.aiRiskFlags.length > 0 && <div className="ext-tag-row">{deal.aiRiskFlags.map((flag) => <span key={flag} className="status-pill warn">{flag}</span>)}</div>}
+                      <div className="market-deal-actions">
+                        {deal.item?.itemUrl && <a className="btn btn-primary" href={deal.item.itemUrl} target="_blank" rel="noreferrer">直达闲鱼</a>}
+                        <Button variant="ghost" type="button" onClick={() => void openHistory(deal.marketItemId)}>历史价走势</Button>
+                        <Button
+                          variant="ghost"
+                          type="button"
+                          disabled={busyId === deal.id || deal.actionStatus === 'inquired'}
+                          onClick={() => isInquiring ? setActiveDealAction(null) : openDealInquire(deal)}
+                        >
+                          {deal.actionStatus === 'inquired' ? '已问询' : '买方问询'}
+                        </Button>
+                        <Button
+                          variant="ghost"
+                          type="button"
+                          disabled={busyId === deal.id || Boolean(deal.convertedProductId)}
+                          onClick={() => isDrafting ? setActiveDealAction(null) : openDealDraft(deal)}
+                        >
+                          {deal.convertedProductId ? '已转商品草稿' : '转卖草稿定价'}
+                        </Button>
+                      </div>
+
+                      {isInquiring && (
+                        <div className="market-inline-drawer" data-market-inquire-drawer>
+                          <p className="market-inline-note">安全保障：发出前将强制把本地会话标记为 <code>trade_role=buyer</code>（卖家 AI 自动回复绝不触发），且同一卖家 24 小时冷却。</p>
+                          <InputField label="首条买方问询内容" value={inquireDraftMessage} onChange={(event) => setInquireDraftMessage(event.target.value)} />
+                          <div className="market-deal-actions">
+                            <Button variant="primary" type="button" disabled={busyId === deal.id} onClick={() => void handleInquireDeal(deal)}>确认发送买方问询</Button>
+                            <Button variant="ghost" type="button" onClick={() => setActiveDealAction(null)}>取消</Button>
+                          </div>
+                        </div>
+                      )}
+
+                      {isDrafting && (
+                        <div className="market-inline-drawer" data-market-draft-drawer>
+                          <p className="market-inline-note">
+                            买入参考价 {formatYuan(deal.priceMinor)}
+                            {deal.benchmarkMedianMinor ? ` · 近 7 天市场中位价 ${formatYuan(deal.benchmarkMedianMinor)}（将同步写入商品知识库）` : ''}
+                          </p>
+                          <InputField label="建议转售定价（元）" type="number" min={0} value={draftResaleYuan} onChange={(event) => setDraftResaleYuan(event.target.value)} />
+                          <div className="market-deal-actions">
+                            <Button variant="primary" type="button" disabled={busyId === deal.id} onClick={() => void handleConvertDraft(deal)}>确认生成商品草稿</Button>
+                            <Button variant="ghost" type="button" onClick={() => setActiveDealAction(null)}>取消</Button>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  </article>
+                );
+              })
+            )}
+          </div>
+
+          {inquiries.length > 0 && (
+            <article className="card panel" data-market-inquiries-card>
+              <div className="panel-head">
+                <div>
+                  <h2>近期买方问询记录（{inquiries.length}）</h2>
+                  <p>记录所有 L2 自动询盘、控制台手动问询与 Hermes MCP 问询；每条均已强制隔离为 buyer 会话。</p>
                 </div>
-              </article>
-            ))
+              </div>
+              <div className="credential-list">
+                {inquiries.map((log) => (
+                  <div key={log.id} className="credential-row">
+                    <div className="credential-mark">{log.status === 'sent' ? '询' : '!'}</div>
+                    <div className="credential-main">
+                      <div className="credential-title">
+                        <strong>商品 {log.externalItemId} · 卖家 {log.sellerRef}</strong>
+                        <span className={`status-pill ${log.status === 'sent' ? 'ok' : 'danger'}`}>{log.status === 'sent' ? '已发送' : '失败'}</span>
+                        <span className="status-pill info">{log.triggerSource === 'auto_l2' ? 'L2 自动' : log.triggerSource === 'mcp_hermes' ? 'Hermes MCP' : '手动问询'}</span>
+                      </div>
+                      <div className="credential-meta">
+                        <span>{log.messageText}</span>
+                        <span>{formatTime(log.createdAt)}</span>
+                        {log.errorMessage && <span className="danger-text">{log.errorMessage}</span>}
+                      </div>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </article>
           )}
         </div>
       )}

@@ -5,6 +5,8 @@ import type {
   MarketDealActionStatus,
   MarketDealEventKind,
   MarketDealEventRecord,
+  MarketInquireLogRecord,
+  MarketInquireTriggerSource,
   MarketItemRecord,
   MarketItemStatus,
   MarketPriceBenchmarkRecord,
@@ -109,9 +111,36 @@ export interface CreateMarketDealEventRow {
   actionStatus: MarketDealActionStatus;
 }
 
+export interface CreateMarketInquireLogRow {
+  adminId: string;
+  accountId?: string;
+  ruleId?: string;
+  dealEventId?: string;
+  marketItemId?: string;
+  externalItemId: string;
+  sellerRef: string;
+  conversationId?: string;
+  externalConversationRef?: string;
+  triggerSource: MarketInquireTriggerSource;
+  messageText: string;
+  status: 'sent' | 'failed';
+  errorCode?: string;
+  errorMessage?: string;
+  createdAt?: string;
+}
+
+export interface UpdateAccountMarketPolicyPatch {
+  allowMarketScan?: boolean;
+  marketCooldownUntil?: string | null;
+  marketLastScanAt?: string;
+  proxyUrlCiphertext?: string | null;
+  proxyMasked?: string | null;
+}
+
 export interface MarketRepository {
   getAccountPolicy(accountId: string): Promise<AccountMarketPolicy>;
-  updateAccountPolicy(accountId: string, patch: { allowMarketScan?: boolean; marketCooldownUntil?: string | null; marketLastScanAt?: string }): Promise<AccountMarketPolicy>;
+  getAccountProxyCiphertext(accountId: string): Promise<string | undefined>;
+  updateAccountPolicy(accountId: string, patch: UpdateAccountMarketPolicyPatch): Promise<AccountMarketPolicy>;
   pauseRulesForAccount(accountId: string, reason: string): Promise<number>;
   detachAccountFromRules(accountId: string): Promise<number>;
 
@@ -142,6 +171,10 @@ export interface MarketRepository {
   listDealEvents(adminId: string, query?: { ruleId?: string; aiStatus?: MarketAiEvalStatus; limit?: number; since?: string }): Promise<MarketDealEventRecord[]>;
   getDealEvent(adminId: string, dealId: string): Promise<MarketDealEventRecord | undefined>;
   updateDealEvent(adminId: string, dealId: string, patch: Partial<Pick<MarketDealEventRecord, 'aiStatus' | 'aiScore' | 'aiRealPriceMinor' | 'aiCondition' | 'aiRiskFlags' | 'aiSummary' | 'actionStatus' | 'inquiredConversationId' | 'convertedProductId'>>): Promise<MarketDealEventRecord | undefined>;
+
+  createInquireLog(input: CreateMarketInquireLogRow): Promise<MarketInquireLogRecord>;
+  listInquireLogs(adminId: string, query?: { ruleId?: string; dealEventId?: string; limit?: number }): Promise<MarketInquireLogRecord[]>;
+  countSentInquiriesSince(input: { adminId: string; ruleId?: string; accountId?: string; sellerRef?: string; sinceIso: string }): Promise<number>;
 }
 
 export function percentileCont(sorted: number[], p: number): number | undefined {
@@ -156,6 +189,7 @@ export function percentileCont(sorted: number[], p: number): number | undefined 
 
 export class MemoryMarketRepository implements MarketRepository {
   private readonly policies = new Map<string, AccountMarketPolicy>();
+  private readonly proxyCiphertexts = new Map<string, string>();
   private readonly rules = new Map<string, MarketWatchRuleRecord>();
   private readonly items = new Map<string, MarketItemRecord>();
   private readonly itemsByExternal = new Map<string, string>();
@@ -163,19 +197,32 @@ export class MemoryMarketRepository implements MarketRepository {
   private readonly benchmarks = new Map<string, MarketPriceBenchmarkRecord>();
   private readonly deals = new Map<string, MarketDealEventRecord>();
   private readonly dealDedupe = new Map<string, string>();
+  private readonly inquireLogs: MarketInquireLogRecord[] = [];
 
   async getAccountPolicy(accountId: string): Promise<AccountMarketPolicy> {
     const existing = this.policies.get(accountId);
-    return existing ? structuredClone(existing) : { accountId, allowMarketScan: false };
+    return existing ? structuredClone(existing) : { accountId, allowMarketScan: false, hasProxy: false };
   }
 
-  async updateAccountPolicy(accountId: string, patch: { allowMarketScan?: boolean; marketCooldownUntil?: string | null; marketLastScanAt?: string }): Promise<AccountMarketPolicy> {
+  async getAccountProxyCiphertext(accountId: string): Promise<string | undefined> {
+    return this.proxyCiphertexts.get(accountId);
+  }
+
+  async updateAccountPolicy(accountId: string, patch: UpdateAccountMarketPolicyPatch): Promise<AccountMarketPolicy> {
     const current = await this.getAccountPolicy(accountId);
+    if (patch.proxyUrlCiphertext === null) {
+      this.proxyCiphertexts.delete(accountId);
+    } else if (patch.proxyUrlCiphertext !== undefined) {
+      this.proxyCiphertexts.set(accountId, patch.proxyUrlCiphertext);
+    }
+    const hasProxy = this.proxyCiphertexts.has(accountId);
     const updated: AccountMarketPolicy = {
       accountId,
       allowMarketScan: patch.allowMarketScan !== undefined ? patch.allowMarketScan : current.allowMarketScan,
       marketCooldownUntil: patch.marketCooldownUntil === null ? undefined : patch.marketCooldownUntil !== undefined ? patch.marketCooldownUntil : current.marketCooldownUntil,
       marketLastScanAt: patch.marketLastScanAt !== undefined ? patch.marketLastScanAt : current.marketLastScanAt,
+      hasProxy,
+      proxyMasked: patch.proxyMasked === null ? undefined : patch.proxyMasked !== undefined ? patch.proxyMasked : (hasProxy ? current.proxyMasked : undefined),
     };
     this.policies.set(accountId, updated);
     return structuredClone(updated);
@@ -203,6 +250,13 @@ export class MemoryMarketRepository implements MarketRepository {
       }
     }
     this.policies.delete(accountId);
+    this.proxyCiphertexts.delete(accountId);
+    for (const log of this.inquireLogs) {
+      if (log.accountId === accountId) {
+        log.accountId = undefined;
+        log.conversationId = undefined;
+      }
+    }
     return count;
   }
 
@@ -596,6 +650,55 @@ export class MemoryMarketRepository implements MarketRepository {
     };
     this.deals.set(dealId, updated);
     return this.enrichDeal(updated);
+  }
+
+  async createInquireLog(input: CreateMarketInquireLogRow): Promise<MarketInquireLogRecord> {
+    const record: MarketInquireLogRecord = {
+      id: createId(),
+      adminId: input.adminId,
+      accountId: input.accountId,
+      ruleId: input.ruleId,
+      dealEventId: input.dealEventId,
+      marketItemId: input.marketItemId,
+      externalItemId: input.externalItemId,
+      sellerRef: input.sellerRef,
+      conversationId: input.conversationId,
+      externalConversationRef: input.externalConversationRef,
+      triggerSource: input.triggerSource,
+      messageText: input.messageText,
+      status: input.status,
+      errorCode: input.errorCode,
+      errorMessage: input.errorMessage,
+      createdAt: input.createdAt ?? new Date().toISOString(),
+    };
+    this.inquireLogs.push(record);
+    return structuredClone(record);
+  }
+
+  async listInquireLogs(adminId: string, query: { ruleId?: string; dealEventId?: string; limit?: number } = {}): Promise<MarketInquireLogRecord[]> {
+    const limit = Math.max(1, Math.min(200, Math.trunc(query.limit ?? 50)));
+    return this.inquireLogs
+      .filter((log) => {
+        if (log.adminId !== adminId) return false;
+        if (query.ruleId && log.ruleId !== query.ruleId) return false;
+        if (query.dealEventId && log.dealEventId !== query.dealEventId) return false;
+        return true;
+      })
+      .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt))
+      .slice(0, limit)
+      .map((log) => structuredClone(log));
+  }
+
+  async countSentInquiriesSince(input: { adminId: string; ruleId?: string; accountId?: string; sellerRef?: string; sinceIso: string }): Promise<number> {
+    const sinceMs = Date.parse(input.sinceIso);
+    return this.inquireLogs.filter((log) => {
+      if (log.adminId !== input.adminId || log.status !== 'sent') return false;
+      if (Date.parse(log.createdAt) < sinceMs) return false;
+      if (input.ruleId && log.ruleId !== input.ruleId) return false;
+      if (input.accountId && log.accountId !== input.accountId) return false;
+      if (input.sellerRef && log.sellerRef !== input.sellerRef) return false;
+      return true;
+    }).length;
   }
 
   private enrichDeal(deal: MarketDealEventRecord): MarketDealEventRecord {

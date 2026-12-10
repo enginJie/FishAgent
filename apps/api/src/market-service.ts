@@ -1,11 +1,16 @@
 import type { ProductRecord, Store } from './domain.js';
 import {
+  MARKET_DEFAULT_INQUIRE_TEMPLATE,
   MARKET_DEFAULT_POLL_INTERVAL_SECONDS,
+  MARKET_INQUIRE_DAILY_ACCOUNT_MAX,
+  MARKET_INQUIRE_SELLER_COOLDOWN_MS,
   MARKET_MAX_DETAIL_FETCHES_PER_RUN,
   MARKET_MIN_POLL_INTERVAL_SECONDS,
   type AccountMarketPolicy,
   type MarketAiEvalStatus,
   type MarketDealEventRecord,
+  type MarketInquireLogRecord,
+  type MarketInquireTriggerSource,
   type MarketItemRecord,
   type MarketItemStatus,
   type MarketPriceBenchmarkRecord,
@@ -15,11 +20,13 @@ import {
   type MarketWatchRuleType,
 } from './market-domain.js';
 import { MarketDealEvaluator, evaluateCoarseRuleFilter } from './market-deal-evaluator.js';
+import { AccountProxyRuntime, encryptAccountProxyUrl, validateAndNormalizeProxyUrl } from './market-proxy.js';
 import { PerAccountScanCoordinator, computeNextMarketRunAt, computeRiskCooldown } from './market-rate-limiter.js';
 import type { MarketRepository } from './market-repository.js';
 import type { NotificationService } from './notification-service.js';
 import { createId, digestJson } from './security.js';
 import { ProductService, ServiceError } from './services.js';
+import type { MarketInquirePort } from './xianyu-market-inquire.js';
 import type { MarketSearchPort } from './xianyu-market-search.js';
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -86,8 +93,17 @@ export interface RunRuleSummary {
   detailsFetched: number;
   dealsCreated: number;
   notifiedCount: number;
+  inquiredCount?: number;
   error?: string;
   nextRunAt: string;
+}
+
+export interface MarketServiceOptions {
+  publicWebUrl?: string;
+  inquirePort?: MarketInquirePort;
+  proxyRuntime?: AccountProxyRuntime;
+  encryptionKey?: string;
+  allowPrivateProxy?: boolean;
 }
 
 export class MarketService {
@@ -99,7 +115,7 @@ export class MarketService {
     private readonly notifications: NotificationService,
     private readonly products: ProductService,
     private readonly coordinator = new PerAccountScanCoordinator(),
-    private readonly options: { publicWebUrl?: string } = {},
+    private readonly options: MarketServiceOptions = {},
   ) {}
 
   async getAccountPolicy(adminId: string, accountId: string): Promise<AccountMarketPolicy> {
@@ -112,22 +128,46 @@ export class MarketService {
     accountId: string;
     allowMarketScan?: boolean;
     clearCooldown?: boolean;
+    proxyUrl?: string | null;
     requestId: string;
     traceId: string;
   }): Promise<AccountMarketPolicy> {
     await this.assertAccountScope(input.adminId, input.accountId);
+    let proxyUrlCiphertext: string | null | undefined;
+    let proxyMasked: string | null | undefined;
+    if (input.proxyUrl !== undefined) {
+      const trimmed = typeof input.proxyUrl === 'string' ? input.proxyUrl.trim() : '';
+      if (!trimmed) {
+        proxyUrlCiphertext = null;
+        proxyMasked = null;
+      } else {
+        const key = this.options.encryptionKey;
+        if (!key) throw new ServiceError(500, 'ENCRYPTION_KEY_MISSING', '服务端未配置凭据加密密钥，无法保存代理配置');
+        const validated = validateAndNormalizeProxyUrl(trimmed, { allowPrivate: this.options.allowPrivateProxy });
+        proxyUrlCiphertext = encryptAccountProxyUrl(validated.normalizedUrl, key);
+        proxyMasked = validated.maskedUrl;
+      }
+    }
     const updated = await this.repository.updateAccountPolicy(input.accountId, {
       allowMarketScan: input.allowMarketScan,
       ...(input.clearCooldown ? { marketCooldownUntil: null } : {}),
+      ...(proxyUrlCiphertext !== undefined ? { proxyUrlCiphertext, proxyMasked } : {}),
     });
+    if (input.proxyUrl !== undefined) {
+      await this.options.proxyRuntime?.invalidate(input.accountId);
+    }
     await this.recordAudit(input.adminId, 'market.account_policy.updated', input.accountId, input.requestId, input.traceId, {
       allowMarketScan: updated.allowMarketScan,
       clearCooldown: Boolean(input.clearCooldown),
+      proxyUpdated: input.proxyUrl !== undefined,
+      hasProxy: updated.hasProxy,
+      proxyMasked: updated.proxyMasked ?? null,
     }, input.accountId);
     return updated;
   }
 
   async detachAccount(accountId: string): Promise<void> {
+    await this.options.proxyRuntime?.invalidate(accountId);
     await this.repository.detachAccountFromRules(accountId);
   }
 
@@ -330,6 +370,7 @@ export class MarketService {
       let detailsFetched = 0;
       let dealsCreated = 0;
       let notifiedCount = 0;
+      let inquiredCount = 0;
 
       const existingBenchmarks = await this.repository.getBenchmarks(rule.adminId, rule.id);
       let benchmark7d = existingBenchmarks.find((b) => b.windowDays === 7);
@@ -397,6 +438,7 @@ export class MarketService {
             });
             if (dealOutcome.created) dealsCreated += 1;
             if (dealOutcome.notified) notifiedCount += 1;
+            if (dealOutcome.inquired) inquiredCount += 1;
           }
         }
       } else {
@@ -528,6 +570,7 @@ export class MarketService {
           });
           if (dealOutcome.created) dealsCreated += 1;
           if (dealOutcome.notified) notifiedCount += 1;
+          if (dealOutcome.inquired) inquiredCount += 1;
         }
       }
 
@@ -548,6 +591,7 @@ export class MarketService {
         detailsFetched,
         dealsCreated,
         notifiedCount,
+        inquiredCount,
         nextRunAt,
       };
     }, { skipGap: options.skipGap });
@@ -651,25 +695,196 @@ export class MarketService {
     return { item: observed.item, evaluation };
   }
 
+  async listInquireLogs(adminId: string, query?: { ruleId?: string; dealEventId?: string; limit?: number }): Promise<MarketInquireLogRecord[]> {
+    return this.repository.listInquireLogs(adminId, query);
+  }
+
+  async inquireDeal(input: {
+    adminId: string;
+    dealId: string;
+    accountId?: string;
+    message?: string;
+    triggerSource: MarketInquireTriggerSource;
+    requestId: string;
+    traceId: string;
+  }): Promise<{ deal: MarketDealEventRecord; inquireLog: MarketInquireLogRecord; conversationId?: string }> {
+    if (!UUID_RE.test(input.dealId)) throw new ServiceError(404, 'NOT_FOUND', 'deal event not found');
+    const inquirePort = this.options.inquirePort;
+    if (!inquirePort) {
+      throw new ServiceError(503, 'MARKET_INQUIRE_NOT_CONFIGURED', '买方问询通道未配置');
+    }
+    const deal = await this.repository.getDealEvent(input.adminId, input.dealId);
+    if (!deal || !deal.item) throw new ServiceError(404, 'NOT_FOUND', 'deal event not found');
+    if (deal.actionStatus === 'inquired') {
+      throw new ServiceError(409, 'MARKET_DEAL_ALREADY_INQUIRED', '该捡漏事件已发送过买方问询，避免重复打扰卖家');
+    }
+    if (deal.item.status === 'sold_or_removed') {
+      throw new ServiceError(409, 'MARKET_ITEM_UNAVAILABLE', '该商品已售出或下架，无需发起问询');
+    }
+    const sellerRef = deal.item.sellerRef?.replace(/@goofish$/i, '').trim();
+    if (!sellerRef) {
+      throw new ServiceError(409, 'MARKET_INQUIRE_SELLER_MISSING', '商品未获取到卖家 ID，无法自动创建买方咨询会话');
+    }
+
+    const rule = await this.repository.getRule(input.adminId, deal.ruleId);
+    const accountId = input.accountId?.trim() || rule?.monitorAccountId;
+    if (!accountId) {
+      throw new ServiceError(409, 'MARKET_ACCOUNT_MISSING', '请指定用于发送问询的闲鱼账号');
+    }
+    await this.assertAccountScope(input.adminId, accountId);
+
+    const nowMs = Date.now();
+    const dayAgoIso = new Date(nowMs - MARKET_INQUIRE_SELLER_COOLDOWN_MS).toISOString();
+
+    // Guard 1: 24h per-seller cooldown across all rules and triggers
+    const sellerRecentCount = await this.repository.countSentInquiriesSince({
+      adminId: input.adminId,
+      sellerRef,
+      sinceIso: dayAgoIso,
+    });
+    if (sellerRecentCount > 0) {
+      throw new ServiceError(409, 'MARKET_INQUIRE_SELLER_COOLDOWN', '近 24 小时内已向该卖家发起过买方问询，触发防打扰冷却');
+    }
+
+    // Guard 2: Daily quota checks (Beijing day start approximated via rolling 24h window)
+    const accountDailyCount = await this.repository.countSentInquiriesSince({
+      adminId: input.adminId,
+      accountId,
+      sinceIso: dayAgoIso,
+    });
+    if (accountDailyCount >= MARKET_INQUIRE_DAILY_ACCOUNT_MAX) {
+      throw new ServiceError(429, 'MARKET_INQUIRE_DAILY_QUOTA_EXCEEDED', `该账号近 24 小时买方问询已达安全上限（${MARKET_INQUIRE_DAILY_ACCOUNT_MAX} 次）`);
+    }
+    if (input.triggerSource === 'auto_l2' && rule) {
+      if (rule.inquireMaxPerDay <= 0) {
+        throw new ServiceError(409, 'MARKET_INQUIRE_DAILY_QUOTA_EXCEEDED', '该规则自动询盘每日上限为 0');
+      }
+      const ruleDailyCount = await this.repository.countSentInquiriesSince({
+        adminId: input.adminId,
+        ruleId: rule.id,
+        sinceIso: dayAgoIso,
+      });
+      if (ruleDailyCount >= rule.inquireMaxPerDay) {
+        throw new ServiceError(429, 'MARKET_INQUIRE_DAILY_QUOTA_EXCEEDED', `该规则近 24 小时自动询盘已达上限（${rule.inquireMaxPerDay} 次）`);
+      }
+    }
+
+    const messageText = renderInquireMessage(input.message ?? rule?.inquireTemplate, deal.item);
+    if (messageText.length < 2 || messageText.length > 300) {
+      throw new ServiceError(422, 'VALIDATION_FAILED', '问询话术长度需在 2-300 字符之间');
+    }
+
+    try {
+      const dispatch = await inquirePort.sendBuyerInquiry({
+        adminId: input.adminId,
+        accountId,
+        externalItemId: deal.item.externalItemId,
+        itemTitle: deal.item.title,
+        itemImageUrl: deal.item.imageUrls[0],
+        sellerRef,
+        sellerNickname: deal.item.sellerNickname,
+        messageText,
+        requestId: input.requestId,
+        traceId: input.traceId,
+      });
+
+      const inquireLog = await this.repository.createInquireLog({
+        adminId: input.adminId,
+        accountId,
+        ruleId: rule?.id,
+        dealEventId: deal.id,
+        marketItemId: deal.item.id,
+        externalItemId: deal.item.externalItemId,
+        sellerRef,
+        conversationId: dispatch.conversationId,
+        externalConversationRef: dispatch.externalConversationRef,
+        triggerSource: input.triggerSource,
+        messageText,
+        status: 'sent',
+      });
+      const updatedDeal = await this.repository.updateDealEvent(input.adminId, deal.id, {
+        actionStatus: 'inquired',
+        inquiredConversationId: dispatch.conversationId,
+      });
+      await this.recordAudit(input.adminId, 'market.deal.inquired', deal.id, input.requestId, input.traceId, {
+        accountId,
+        externalItemId: deal.item.externalItemId,
+        sellerRef,
+        conversationId: dispatch.conversationId,
+        triggerSource: input.triggerSource,
+      }, accountId);
+
+      return { deal: updatedDeal ?? deal, inquireLog, conversationId: dispatch.conversationId };
+    } catch (error) {
+      const code = error instanceof ServiceError ? error.code : 'MARKET_INQUIRE_FAILED';
+      const msg = error instanceof Error ? error.message.slice(0, 240) : '买方问询发送失败';
+      await this.repository.createInquireLog({
+        adminId: input.adminId,
+        accountId,
+        ruleId: rule?.id,
+        dealEventId: deal.id,
+        marketItemId: deal.item.id,
+        externalItemId: deal.item.externalItemId,
+        sellerRef,
+        triggerSource: input.triggerSource,
+        messageText,
+        status: 'failed',
+        errorCode: code,
+        errorMessage: msg,
+      });
+      await this.repository.updateDealEvent(input.adminId, deal.id, { actionStatus: 'inquire_failed' });
+      await this.recordAudit(input.adminId, 'market.deal.inquire_failed', deal.id, input.requestId, input.traceId, {
+        accountId,
+        externalItemId: deal.item.externalItemId,
+        sellerRef,
+        triggerSource: input.triggerSource,
+        errorCode: code,
+      }, accountId);
+      throw error instanceof ServiceError ? error : new ServiceError(502, code, msg);
+    }
+  }
+
   async convertDealToProductDraft(input: {
     adminId: string;
     dealId: string;
     targetAccountId: string;
+    priceMinor?: number;
+    title?: string;
     requestId: string;
     traceId: string;
-  }): Promise<{ deal: MarketDealEventRecord; product: ProductRecord }> {
+  }): Promise<{ deal: MarketDealEventRecord; product: ProductRecord; pricingReference: { suggestedPriceMinor: number; benchmark7d?: MarketPriceBenchmarkRecord; benchmark30d?: MarketPriceBenchmarkRecord } }> {
     if (!UUID_RE.test(input.dealId)) throw new ServiceError(404, 'NOT_FOUND', 'deal event not found');
     await this.assertAccountScope(input.adminId, input.targetAccountId);
     const deal = await this.repository.getDealEvent(input.adminId, input.dealId);
     if (!deal || !deal.item) throw new ServiceError(404, 'NOT_FOUND', 'deal event not found');
 
-    const suggestedPriceMinor = deal.benchmarkMedianMinor && deal.benchmarkMedianMinor > deal.priceMinor
-      ? deal.benchmarkMedianMinor
-      : deal.priceMinor;
+    const benchmarks = await this.repository.getBenchmarks(input.adminId, deal.ruleId);
+    const benchmark7d = benchmarks.find((b) => b.windowDays === 7);
+    const benchmark30d = benchmarks.find((b) => b.windowDays === 30);
+
+    const autoSuggested = benchmark7d?.soldMedianMinor
+      ?? benchmark7d?.activeMedianMinor
+      ?? benchmark30d?.soldMedianMinor
+      ?? benchmark30d?.activeMedianMinor
+      ?? deal.benchmarkMedianMinor
+      ?? deal.priceMinor;
+    const defaultSuggestedPriceMinor = Math.max(deal.priceMinor, Math.round(autoSuggested));
+    const finalPriceMinor = input.priceMinor !== undefined
+      ? normalizeOptionalPriceMinor(input.priceMinor) ?? defaultSuggestedPriceMinor
+      : defaultSuggestedPriceMinor;
+    const estimatedSpreadMinor = finalPriceMinor - deal.priceMinor;
+    const customTitle = input.title?.trim();
+
     const kbLines = [
       `来源参考商品：${deal.item.itemUrl}`,
       `捡漏参考买入价：¥${(deal.priceMinor / 100).toFixed(2)}`,
-      deal.benchmarkMedianMinor ? `近7天市场中位价参考：¥${(deal.benchmarkMedianMinor / 100).toFixed(2)}` : undefined,
+      `建议转售定价：¥${(finalPriceMinor / 100).toFixed(2)}${estimatedSpreadMinor > 0 ? `（预计毛差 +¥${(estimatedSpreadMinor / 100).toFixed(2)}）` : ''}`,
+      benchmark7d?.activeMedianMinor
+        ? `近7天行情：在售中位 ¥${(benchmark7d.activeMedianMinor / 100).toFixed(0)} / P25 ¥${((benchmark7d.activeP25Minor ?? benchmark7d.activeMedianMinor) / 100).toFixed(0)} / P10 ¥${((benchmark7d.activeP10Minor ?? benchmark7d.activeMedianMinor) / 100).toFixed(0)}${benchmark7d.soldMedianMinor ? ` / 近似成交中位 ¥${(benchmark7d.soldMedianMinor / 100).toFixed(0)}` : ''}（样本 ${benchmark7d.sampleCount}）`
+        : deal.benchmarkMedianMinor ? `近7天市场中位价参考：¥${(deal.benchmarkMedianMinor / 100).toFixed(2)}` : undefined,
+      benchmark30d?.activeMedianMinor
+        ? `近30天行情：在售中位 ¥${(benchmark30d.activeMedianMinor / 100).toFixed(0)}${benchmark30d.soldMedianMinor ? ` / 近似成交中位 ¥${(benchmark30d.soldMedianMinor / 100).toFixed(0)}` : ''}（样本 ${benchmark30d.sampleCount}）`
+        : undefined,
       deal.aiCondition ? `AI 识别成色：${deal.aiCondition}` : undefined,
       deal.aiSummary ? `AI 验货备注：${deal.aiSummary}` : undefined,
     ].filter(Boolean).join('\n');
@@ -677,9 +892,9 @@ export class MarketService {
     const product = await this.products.create({
       adminId: input.adminId,
       accountId: input.targetAccountId,
-      title: deal.item.title.slice(0, 60),
+      title: (customTitle || deal.item.title).slice(0, 60),
       description: deal.item.description ?? deal.item.title,
-      priceMinor: suggestedPriceMinor,
+      priceMinor: finalPriceMinor,
       knowledgeBase: kbLines,
       requestId: input.requestId,
       traceId: input.traceId,
@@ -690,7 +905,15 @@ export class MarketService {
       convertedProductId: product.id,
     });
 
-    return { deal: updated ?? deal, product };
+    return {
+      deal: updated ?? deal,
+      product,
+      pricingReference: {
+        suggestedPriceMinor: defaultSuggestedPriceMinor,
+        benchmark7d,
+        benchmark30d,
+      },
+    };
   }
 
   private async evaluateAndNotifyDeal(input: {
@@ -700,7 +923,7 @@ export class MarketService {
     eventKind: 'new_low_price' | 'price_drop' | 'below_benchmark';
     benchmark7d?: MarketPriceBenchmarkRecord;
     discountPct?: number;
-  }): Promise<{ created: boolean; notified: boolean }> {
+  }): Promise<{ created: boolean; notified: boolean; inquired: boolean }> {
     const { rule, accountId, item, eventKind, benchmark7d, discountPct } = input;
     const dedupeSignature = `${eventKind}:${item.currentPriceMinor}`;
 
@@ -747,7 +970,7 @@ export class MarketService {
     });
 
     if (deduplicated || filteredOut) {
-      return { created: !deduplicated, notified: false };
+      return { created: !deduplicated, notified: false, inquired: false };
     }
 
     const priceYuan = (item.currentPriceMinor / 100).toFixed(0);
@@ -789,7 +1012,31 @@ export class MarketService {
       },
     });
 
-    return { created: true, notified: true };
+    let inquired = false;
+    if (
+      rule.actionMode === 'notify_and_inquire'
+      && rule.inquireMaxPerDay > 0
+      && this.options.inquirePort
+      && item.sellerRef
+      && (aiStatus === 'passed' || (!rule.aiFilterEnabled && aiStatus === 'skipped'))
+    ) {
+      try {
+        await this.inquireDeal({
+          adminId: rule.adminId,
+          dealId: deal.id,
+          accountId,
+          message: rule.inquireTemplate,
+          triggerSource: 'auto_l2',
+          requestId: `market-auto-inquire:${deal.id}`,
+          traceId: `market-auto-inquire:${deal.id}`,
+        });
+        inquired = true;
+      } catch {
+        // Auto-inquire cooldown/quota/transport failures must never suppress the WeChat notification.
+      }
+    }
+
+    return { created: true, notified: true, inquired };
   }
 
   private async handleRunFailure(
@@ -979,8 +1226,17 @@ function normalizeDiscountPct(value: number | undefined): number | undefined {
 
 function normalizeInquireLimit(value: number): number {
   const n = Number(value);
-  if (!Number.isInteger(n) || n < 1 || n > 20) {
-    throw new ServiceError(422, 'VALIDATION_FAILED', '每日问询上限需为 1-20 的整数');
+  if (!Number.isInteger(n) || n < 0 || n > 20) {
+    throw new ServiceError(422, 'VALIDATION_FAILED', '每日问询上限需为 0-20 的整数');
   }
   return n;
+}
+
+function renderInquireMessage(template: string | undefined, item: Pick<MarketItemRecord, 'title' | 'currentPriceMinor'>): string {
+  const base = (template?.trim() || MARKET_DEFAULT_INQUIRE_TEMPLATE).slice(0, 300);
+  const priceYuan = (item.currentPriceMinor / 100).toFixed(item.currentPriceMinor % 100 === 0 ? 0 : 2);
+  return base
+    .replaceAll('{{title}}', item.title.slice(0, 40))
+    .replaceAll('{{price}}', `¥${priceYuan}`)
+    .trim();
 }

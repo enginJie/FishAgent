@@ -139,12 +139,12 @@ export function buildOpenApiSpec(serverUrl = '/'): Record<string, unknown> {
         post: { summary: '发起 Workspace Agent 任务', 'x-required-scope': 'workspace:run', responses: { '201': { description: 'Run started' } } },
       },
       '/api/v1/accounts/{accountId}/market-policy': {
-        get: { summary: '查看账号低频巡检许可与风控冷却状态', 'x-required-scope': 'market:read', responses: { '200': { description: 'Market policy' } } },
-        patch: { summary: '开关账号低频巡检许可或清除冷却', 'x-required-scope': 'market:write', responses: { '200': { description: 'Policy updated' } } },
+        get: { summary: '查看账号低频巡检许可、加密代理状态与风控冷却状态', 'x-required-scope': 'market:read', responses: { '200': { description: 'Market policy' } } },
+        patch: { summary: '开关账号低频巡检许可、配置/清除加密代理或解除冷却', 'x-required-scope': 'market:write', responses: { '200': { description: 'Policy updated' } } },
       },
       '/api/v1/market/rules': {
         get: { summary: '列出关键词搜索与单品盯盘监控规则', 'x-required-scope': 'market:read', responses: { '200': { description: 'Watch rules' } } },
-        post: { summary: '创建监控规则（默认 7 分钟低频 + 夜间降频）', 'x-required-scope': 'market:write', responses: { '201': { description: 'Rule created' } } },
+        post: { summary: '创建监控规则（默认 7 分钟低频 + 夜间降频，可选 L2 买方自动询盘）', 'x-required-scope': 'market:write', responses: { '201': { description: 'Rule created' } } },
       },
       '/api/v1/market/rules/{ruleId}/run-now': {
         post: { summary: '手动立即执行一次规则巡检', 'x-required-scope': 'market:write', responses: { '200': { description: 'Run summary' } } },
@@ -164,8 +164,14 @@ export function buildOpenApiSpec(serverUrl = '/'): Record<string, unknown> {
       '/api/v1/market/deals': {
         get: { summary: '查询低价捡漏与盯盘降价事件流', 'x-required-scope': 'market:read', responses: { '200': { description: 'Deal events' } } },
       },
+      '/api/v1/market/deals/{dealId}/inquire': {
+        post: { summary: '向卖家发起高意向买方首条咨询（强制标记 trade_role=buyer、日限额与 24h 卖家冷却）', 'x-required-scope': 'market:engage', responses: { '200': { description: 'Inquiry sent' } } },
+      },
+      '/api/v1/market/inquiries': {
+        get: { summary: '查询买方问询记录与冷却历史', 'x-required-scope': 'market:read', responses: { '200': { description: 'Inquire logs' } } },
+      },
       '/api/v1/market/deals/{dealId}/convert-to-product-draft': {
-        post: { summary: '将捡漏商品一键转为卖家端商品草稿', 'x-required-scope': 'market:write', responses: { '201': { description: 'Product draft created' } } },
+        post: { summary: '结合 7d/30d 历史行情定价参考将捡漏商品一键转为卖家端商品草稿', 'x-required-scope': 'market:write', responses: { '201': { description: 'Product draft created' } } },
       },
     },
   };

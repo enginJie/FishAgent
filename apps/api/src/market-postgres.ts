@@ -6,6 +6,8 @@ import type {
   MarketDealActionStatus,
   MarketDealEventKind,
   MarketDealEventRecord,
+  MarketInquireLogRecord,
+  MarketInquireTriggerSource,
   MarketItemRecord,
   MarketItemStatus,
   MarketPriceBenchmarkRecord,
@@ -16,8 +18,10 @@ import type {
 } from './market-domain.js';
 import type {
   CreateMarketDealEventRow,
+  CreateMarketInquireLogRow,
   CreateMarketWatchRuleRow,
   MarketRepository,
+  UpdateAccountMarketPolicyPatch,
   UpdateMarketWatchRuleRow,
   UpsertMarketItemRow,
 } from './market-repository.js';
@@ -166,25 +170,58 @@ function mapDealRow(row: Record<string, unknown>, item?: MarketItemRecord): Mark
   };
 }
 
+function mapInquireLogRow(row: Record<string, unknown>): MarketInquireLogRecord {
+  return {
+    id: String(row.id),
+    adminId: String(row.admin_id),
+    accountId: optStr(row.account_id),
+    ruleId: optStr(row.rule_id),
+    dealEventId: optStr(row.deal_event_id),
+    marketItemId: optStr(row.market_item_id),
+    externalItemId: String(row.external_item_id),
+    sellerRef: String(row.seller_ref),
+    conversationId: optStr(row.conversation_id),
+    externalConversationRef: optStr(row.external_conversation_ref),
+    triggerSource: String(row.trigger_source) as MarketInquireTriggerSource,
+    messageText: String(row.message_text),
+    status: String(row.status) as 'sent' | 'failed',
+    errorCode: optStr(row.error_code),
+    errorMessage: optStr(row.error_message),
+    createdAt: iso(row.created_at),
+  };
+}
+
 export class PostgresMarketRepository implements MarketRepository {
   constructor(private readonly pool: Pool) {}
 
   async getAccountPolicy(accountId: string): Promise<AccountMarketPolicy> {
     const result = await this.pool.query(
-      `select id, allow_market_scan, market_cooldown_until, market_last_scan_at from accounts.accounts where id = $1`,
+      `select id, allow_market_scan, market_cooldown_until, market_last_scan_at,
+              market_proxy_url_ciphertext is not null as has_proxy, market_proxy_masked
+         from accounts.accounts where id = $1`,
       [accountId],
     );
     const row = result.rows[0];
-    if (!row) return { accountId, allowMarketScan: false };
+    if (!row) return { accountId, allowMarketScan: false, hasProxy: false };
     return {
       accountId: String(row.id),
       allowMarketScan: Boolean(row.allow_market_scan),
       marketCooldownUntil: optIso(row.market_cooldown_until),
       marketLastScanAt: optIso(row.market_last_scan_at),
+      hasProxy: Boolean(row.has_proxy),
+      proxyMasked: optStr(row.market_proxy_masked),
     };
   }
 
-  async updateAccountPolicy(accountId: string, patch: { allowMarketScan?: boolean; marketCooldownUntil?: string | null; marketLastScanAt?: string }): Promise<AccountMarketPolicy> {
+  async getAccountProxyCiphertext(accountId: string): Promise<string | undefined> {
+    const result = await this.pool.query(
+      `select market_proxy_url_ciphertext from accounts.accounts where id = $1`,
+      [accountId],
+    );
+    return optStr(result.rows[0]?.market_proxy_url_ciphertext);
+  }
+
+  async updateAccountPolicy(accountId: string, patch: UpdateAccountMarketPolicyPatch): Promise<AccountMarketPolicy> {
     const sets: string[] = ['updated_at = now()'];
     const params: unknown[] = [accountId];
     if (patch.allowMarketScan !== undefined) {
@@ -199,17 +236,29 @@ export class PostgresMarketRepository implements MarketRepository {
       params.push(patch.marketLastScanAt);
       sets.push(`market_last_scan_at = $${params.length}::timestamptz`);
     }
+    if (patch.proxyUrlCiphertext !== undefined) {
+      params.push(patch.proxyUrlCiphertext);
+      sets.push(`market_proxy_url_ciphertext = $${params.length}`);
+    }
+    if (patch.proxyMasked !== undefined) {
+      params.push(patch.proxyMasked);
+      sets.push(`market_proxy_masked = $${params.length}`);
+    }
     const result = await this.pool.query(
-      `update accounts.accounts set ${sets.join(', ')} where id = $1 returning id, allow_market_scan, market_cooldown_until, market_last_scan_at`,
+      `update accounts.accounts set ${sets.join(', ')} where id = $1
+        returning id, allow_market_scan, market_cooldown_until, market_last_scan_at,
+                  market_proxy_url_ciphertext is not null as has_proxy, market_proxy_masked`,
       params,
     );
     const row = result.rows[0];
-    if (!row) return { accountId, allowMarketScan: false };
+    if (!row) return { accountId, allowMarketScan: false, hasProxy: false };
     return {
       accountId: String(row.id),
       allowMarketScan: Boolean(row.allow_market_scan),
       marketCooldownUntil: optIso(row.market_cooldown_until),
       marketLastScanAt: optIso(row.market_last_scan_at),
+      hasProxy: Boolean(row.has_proxy),
+      proxyMasked: optStr(row.market_proxy_masked),
     };
   }
 
@@ -655,5 +704,75 @@ export class PostgresMarketRepository implements MarketRepository {
       params,
     );
     return result.rows[0] ? this.getDealEvent(adminId, dealId) : undefined;
+  }
+
+  async createInquireLog(input: CreateMarketInquireLogRow): Promise<MarketInquireLogRecord> {
+    const result = await this.pool.query(
+      `insert into market.inquire_logs
+        (admin_id, account_id, rule_id, deal_event_id, market_item_id, external_item_id, seller_ref,
+         conversation_id, external_conversation_ref, trigger_source, message_text, status, error_code, error_message, created_at)
+       values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,coalesce($15::timestamptz, now()))
+       returning *`,
+      [
+        input.adminId,
+        input.accountId ?? null,
+        input.ruleId ?? null,
+        input.dealEventId ?? null,
+        input.marketItemId ?? null,
+        input.externalItemId,
+        input.sellerRef,
+        input.conversationId ?? null,
+        input.externalConversationRef ?? null,
+        input.triggerSource,
+        input.messageText,
+        input.status,
+        input.errorCode ?? null,
+        input.errorMessage ?? null,
+        input.createdAt ?? null,
+      ],
+    );
+    return mapInquireLogRow(result.rows[0]);
+  }
+
+  async listInquireLogs(adminId: string, query: { ruleId?: string; dealEventId?: string; limit?: number } = {}): Promise<MarketInquireLogRecord[]> {
+    const limit = Math.max(1, Math.min(200, Math.trunc(query.limit ?? 50)));
+    const conditions = ['admin_id = $1'];
+    const params: unknown[] = [adminId];
+    if (query.ruleId) {
+      params.push(query.ruleId);
+      conditions.push(`rule_id = $${params.length}`);
+    }
+    if (query.dealEventId) {
+      params.push(query.dealEventId);
+      conditions.push(`deal_event_id = $${params.length}`);
+    }
+    params.push(limit);
+    const result = await this.pool.query(
+      `select * from market.inquire_logs where ${conditions.join(' and ')} order by created_at desc limit $${params.length}`,
+      params,
+    );
+    return result.rows.map(mapInquireLogRow);
+  }
+
+  async countSentInquiriesSince(input: { adminId: string; ruleId?: string; accountId?: string; sellerRef?: string; sinceIso: string }): Promise<number> {
+    const conditions = ['admin_id = $1', `status = 'sent'`, 'created_at >= $2::timestamptz'];
+    const params: unknown[] = [input.adminId, input.sinceIso];
+    if (input.ruleId) {
+      params.push(input.ruleId);
+      conditions.push(`rule_id = $${params.length}`);
+    }
+    if (input.accountId) {
+      params.push(input.accountId);
+      conditions.push(`account_id = $${params.length}`);
+    }
+    if (input.sellerRef) {
+      params.push(input.sellerRef);
+      conditions.push(`seller_ref = $${params.length}`);
+    }
+    const result = await this.pool.query(
+      `select count(*)::int as cnt from market.inquire_logs where ${conditions.join(' and ')}`,
+      params,
+    );
+    return Number(result.rows[0]?.cnt ?? 0);
   }
 }
