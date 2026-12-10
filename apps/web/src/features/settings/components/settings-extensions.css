@@ -1,0 +1,214 @@
+.settings-link-chip {
+  text-decoration: none;
+}
+
+.ext-secret-banner {
+  border: 1px solid var(--success-border);
+  background: var(--success-bg);
+}
+
+.ext-code-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: #fff;
+  margin-bottom: 12px;
+}
+
+.ext-code-row code {
+  min-width: 0;
+  overflow-x: auto;
+  font-size: 12px;
+  color: var(--text);
+}
+
+.ext-hermes-snippet {
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: #fff;
+}
+
+.ext-snippet-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 8px;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.ext-hermes-snippet pre {
+  margin: 0;
+  padding: 10px 12px;
+  border-radius: 6px;
+  background: var(--bg);
+  font-size: 11px;
+  line-height: 1.55;
+  overflow-x: auto;
+  color: var(--text);
+}
+
+.ext-preset-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.ext-form {
+  display: grid;
+  gap: 14px;
+}
+
+.ext-field-group {
+  display: grid;
+  gap: 8px;
+}
+
+.ext-group-label {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--muted);
+}
+
+.ext-chip-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(195px, 1fr));
+  gap: 8px;
+}
+
+.ext-check-chip {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: center;
+  gap: 2px 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: #fff;
+  cursor: pointer;
+  font-size: 12px;
+  color: var(--text);
+}
+
+.ext-check-chip input {
+  grid-row: 1 / span 2;
+  width: 15px;
+  height: 15px;
+}
+
+.ext-check-chip small {
+  color: var(--sub);
+  font-size: 10px;
+}
+
+.ext-check-chip.is-checked {
+  border-color: var(--link);
+  background: var(--soft-blue-bg);
+}
+
+.ext-tag-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-top: 7px;
+}
+
+.ext-scope-tag {
+  display: inline-flex;
+  align-items: center;
+  height: 19px;
+  padding: 0 6px;
+  border-radius: 4px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  color: var(--muted);
+  font-size: 10px;
+}
+
+.ext-form-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.ext-channel-cards {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.ext-channel-guide {
+  text-align: left;
+  padding: 14px;
+  border: 1px solid var(--border);
+  background: #fff;
+  cursor: pointer;
+  display: grid;
+  gap: 8px;
+  align-content: start;
+}
+
+.ext-channel-guide.is-selected {
+  border-color: var(--link);
+  background: var(--soft-blue-bg);
+}
+
+.ext-guide-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.ext-guide-head strong {
+  font-size: 13px;
+  color: var(--text);
+}
+
+.ext-channel-guide p {
+  margin: 0;
+  font-size: 11px;
+  line-height: 1.55;
+  color: var(--muted);
+}
+
+.ext-quiet-row {
+  display: grid;
+  gap: 8px;
+}
+
+.ext-quiet-inputs {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 180px));
+  gap: 12px;
+}
+
+.ext-delivery-row {
+  grid-template-columns: 36px minmax(0, 1fr);
+}
+
+.ext-delivery-error {
+  margin: 6px 0 0;
+  font-size: 11px;
+  color: var(--danger);
+}
+
+@media (max-width: 900px) {
+  .ext-channel-cards {
+    grid-template-columns: 1fr;
+  }
+  .ext-code-row {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .ext-quiet-inputs {
+    grid-template-columns: 1fr;
+  }
+}

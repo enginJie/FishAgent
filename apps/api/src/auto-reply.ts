@@ -174,6 +174,7 @@ export interface AutoReplyServiceOptions {
   tradeRoleResolver?: ConversationTradeRoleResolver;
   maxMessageAgeMs?: number;
   now?: () => number;
+  onHandoff?: (event: { adminId: string; accountId: string; conversationId: string; runId: string; reason: string; intent?: string; buyerName?: string }) => Promise<void> | void;
 }
 
 export interface AutoReplyServiceRuntimeOptions {
@@ -230,6 +231,7 @@ export class AutoReplyService {
   private readonly tradeRoleResolver: ConversationTradeRoleResolver;
   private readonly maxMessageAgeMs: number;
   private readonly now: () => number;
+  private readonly onHandoff?: AutoReplyServiceOptions['onHandoff'];
   private readonly pendingInitialWindows = new Map<string, PendingInitialWindow>();
   private readonly activeGenerationTasks = new Map<string, ActiveGenerationTask>();
 
@@ -261,6 +263,7 @@ export class AutoReplyService {
     this.tradeRoleResolver = options.tradeRoleResolver ?? new ConversationTradeRoleResolver(store);
     this.maxMessageAgeMs = options.maxMessageAgeMs ?? DEFAULT_AUTO_REPLY_MAX_MESSAGE_AGE_MS;
     this.now = options.now ?? (() => Date.now());
+    this.onHandoff = options.onHandoff;
   }
 
   async processInbound(input: { adminId: string; conversationId: string; inboundMessageId: string; senderName?: string; requestId?: string; traceId?: string; sourceEventId?: string; sourceSequence?: number }): Promise<AutoReplyProcessResult> {
@@ -662,6 +665,7 @@ export class AutoReplyService {
           output: { decision: 'handoff', riskFlags },
         } });
         await this.recordAudit(input.adminId, conversation.accountId, run.id, requestId, traceId, { decision: 'handoff', intent: classification.intent, riskFlags });
+        void Promise.resolve(this.onHandoff?.({ adminId: input.adminId, accountId: conversation.accountId, conversationId: conversation.id, runId: run.id, reason, intent: classification.intent, buyerName: conversation.buyerDisplayName ?? conversation.buyerRef })).catch(() => undefined);
         return { run: updated ?? run, inboundMessage, classification, context };
       }
 
@@ -721,6 +725,7 @@ export class AutoReplyService {
           error: { code: 'GENERATED_CONTENT_BLOCKED' },
         } });
         await this.recordAudit(input.adminId, conversation.accountId, run.id, requestId, traceId, { decision: 'handoff', intent: classification.intent, failureCode: 'GENERATED_CONTENT_BLOCKED' });
+        void Promise.resolve(this.onHandoff?.({ adminId: input.adminId, accountId: conversation.accountId, conversationId: conversation.id, runId: run.id, reason: 'generated_sensitive_content', intent: classification.intent, buyerName: conversation.buyerDisplayName ?? conversation.buyerRef })).catch(() => undefined);
         return { run: updated ?? run, inboundMessage, classification, context };
       }
 
@@ -932,6 +937,7 @@ export class AutoReplyService {
           buyer,
           payload: { status: 'handoff', decision: 'handoff', failureCode, reason },
         });
+        void Promise.resolve(this.onHandoff?.({ adminId: input.adminId, accountId: conversation.accountId, conversationId: conversation.id, runId: run.id, reason: reason ?? failureCode, intent: run.intent, buyerName: conversation.buyerDisplayName ?? conversation.buyerRef })).catch(() => undefined);
         return { run: updated ?? run, inboundMessage };
       }
       const reason = safeEventReason(error);

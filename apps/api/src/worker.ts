@@ -57,6 +57,7 @@ productAutomationOrderRefreshWorker.start();
 runtime.paymentEventWorker.start();
 accountRiskAlertWorker.start();
 productAutomationReminderWorker.start();
+runtime.notificationDispatchWorker.start();
 const shutdown = (signal: string) => {
   void (async () => {
     await outcomeReviewWorker?.stop();
@@ -65,6 +66,7 @@ const shutdown = (signal: string) => {
     await runtime.paymentEventWorker.stop();
     await accountRiskAlertWorker.stop();
     await productAutomationReminderWorker.stop();
+    await runtime.notificationDispatchWorker.stop();
     await worker.stop();
     await runtime.modelProviderRuntime.close();
     await runtime.xianyuIm.close();

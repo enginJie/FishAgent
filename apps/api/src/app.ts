@@ -72,12 +72,26 @@ import { PostgresStore } from './store-postgres.js';
 import type { PasswordLoginTransport } from './password-login-port.js';
 import { XianyuPasswordHttp } from './xianyu-password-http.js';
 import {OfficialPasswordDeviceFactory} from './password-device-sdk.js';
+import { ApiKeyService, MemoryApiKeyRateLimiter, extractBearerToken } from './api-key-service.js';
+import { MemoryApiKeyRepository } from './api-key-repository.js';
+import { PostgresApiKeyRepository } from './api-key-postgres.js';
+import { assertApiKeyAccountAllowed, enforceApiKeyRouteAccess, filterByApiKeyAccounts } from './api-key-route-policy.js';
+import { buildOpenApiSpec } from './openapi-spec.js';
+import { NotificationService } from './notification-service.js';
+import { MemoryNotificationRepository } from './notification-repository.js';
+import { PostgresNotificationRepository } from './notification-postgres.js';
+import { NotificationAdapters } from './notification-adapters.js';
+import { NotificationDispatchWorker } from './notification-dispatch-worker.js';
+import type { NotificationDeliveryStatus, NotificationEventType } from './notification-domain.js';
 
 export interface AppRuntime {
   config: AppConfig;
   store: Store;
   auth: AuthService;
   invites: InviteService;
+  apiKeys: ApiKeyService;
+  notifications: NotificationService;
+  notificationDispatchWorker: NotificationDispatchWorker;
   accounts: AccountService;
   coupons: CouponService;
   orders: OrderService;
@@ -131,6 +145,7 @@ export interface CreateAppOptions {
   imOwnerUrl?: string;
   passwordTransport?: PasswordLoginTransport;
   passwordRepository?: PasswordLoginRepository;
+  notificationFetch?: typeof fetch;
 }
 
 export function createApp(config: AppConfig = loadConfig(), options: CreateAppOptions = {}): AppRuntime {
@@ -148,11 +163,25 @@ export function createApp(config: AppConfig = loadConfig(), options: CreateAppOp
   const autoReplyModelClient = config.autoReplyModelEnabled === false ? undefined : modelClient;
   const auth = new AuthService(store, config);
   const invites = new InviteService(store, config.credentialEncryptionKey)
+  const apiKeyRepository = store instanceof PostgresStore ? new PostgresApiKeyRepository(store.pool) : new MemoryApiKeyRepository();
+  const apiKeys = new ApiKeyService(apiKeyRepository, store, new MemoryApiKeyRateLimiter());
+  const notificationRepository = store instanceof PostgresStore ? new PostgresNotificationRepository(store.pool) : new MemoryNotificationRepository();
+  const notificationAdapters = new NotificationAdapters({
+    fetchImpl: options.notificationFetch,
+    allowPrivateWebhookByDefault: config.notificationWebhookAllowPrivate,
+    publicWebUrl: config.publicWebUrl,
+  });
+  const notifications = new NotificationService(notificationRepository, store, notificationAdapters, config.credentialEncryptionKey);
+  const notificationDispatchWorker = new NotificationDispatchWorker(notificationRepository, notifications, {
+    onError: (error) => console.error(JSON.stringify({ component: 'notification-dispatch-worker', event: 'poll_failed', error: error instanceof Error ? error.message : String(error) })),
+  });
   const accounts = new AccountService(store, async (input) => {
     const auditId = createId();
     await store.recordAudit({ id: auditId, actorType: 'admin', actorId: input.actorId, action: input.action, targetRef: input.targetRef, requestId: input.requestId, traceId: input.traceId, payloadDigest: digestJson(input.payload), accountId: input.accountId, createdAt: new Date().toISOString() });
     return auditId;
   }, async (resources) => {
+    await apiKeys.removeAccountReference(resources.accountId);
+    await notifications.removeAccountReference(resources.accountId);
     await passwordLogin.forgetAccount(resources.accountId);
     qrLogin.forgetSessions(resources.loginSessionIds);
     await verification?.cancel(resources.accountId);
@@ -350,6 +379,26 @@ export function createApp(config: AppConfig = loadConfig(), options: CreateAppOp
     acknowledgementEvaluator: options.autoReplyAcknowledgementEvaluator,
     godView: autoReplyGodView,
     totalTimeoutMs: autoReplyAgentConfig.totalTimeoutMs,
+    onHandoff: async (event) => {
+      const account = await store.getAccount(event.adminId, event.accountId);
+      const accountLabel = account?.displayName ?? account?.sellerRef ?? event.accountId;
+      await notifications.publishEvent({
+        adminId: event.adminId,
+        accountId: event.accountId,
+        eventType: 'auto_reply.handoff',
+        severity: 'high',
+        dedupeKey: `handoff:${event.conversationId}:${event.runId}`,
+        title: `【需人工接管】${accountLabel} · ${event.buyerName ?? '买家会话'}`,
+        bodyMarkdown: `自动回复已转人工处理。\n原因：${event.reason}${event.intent ? `\n识别意图：${event.intent}` : ''}`,
+        payload: {
+          accountId: event.accountId,
+          conversationId: event.conversationId,
+          runId: event.runId,
+          reason: event.reason,
+          ...(config.publicWebUrl ? { url: `${config.publicWebUrl}/messages` } : {}),
+        },
+      });
+    },
     configProvider: async (adminId, accountId) => {
       const settings = await autoReplyAgentSettings.get(adminId, accountId);
       const runtimeConfig = mergeAutoReplyAgentRuntimeConfig(autoReplyAgentConfig, settings);
@@ -465,6 +514,24 @@ export function createApp(config: AppConfig = loadConfig(), options: CreateAppOp
       if (classifyXianyuFailure({ errorCode, message, accountInvalid }).kind === 'verification_required') {
         xianyuIm.requestVerificationRecovery(adminId, accountId, api);
         await verificationRecoveryBridge?.publish({ adminId, accountId, source: api });
+        const hourBucket = new Date().toISOString().slice(0, 13);
+        const account = await store.getAccount(adminId, accountId);
+        const accountLabel = account?.displayName ?? account?.sellerRef ?? accountId;
+        void notifications.publishEvent({
+          adminId,
+          accountId,
+          eventType: 'account.risk',
+          severity: 'critical',
+          dedupeKey: `account:risk:${accountId}:${api}:${hourBucket}`,
+          title: `【风控告警】${accountLabel} 需要安全验证`,
+          bodyMarkdown: `接口 \`${api}\` 触发闲鱼风控校验（${errorCode ?? 'VERIFICATION_REQUIRED'}），请尽快前往控制台或远程验证恢复连接。`,
+          payload: {
+            accountId,
+            api,
+            errorCode: errorCode ?? 'VERIFICATION_REQUIRED',
+            ...(config.publicWebUrl ? { url: `${config.publicWebUrl}/accounts` } : {}),
+          },
+        }).catch(() => undefined);
       }
     },
     onSuccess: async ({ adminId, accountId, api, startedAt }) => {
@@ -596,7 +663,7 @@ export function createApp(config: AppConfig = loadConfig(), options: CreateAppOp
 
   const server = createServer((request, response) => { void handleRequest(runtime, request, response); });
   const runtime: AppRuntime = {
-    config, store, auth, invites, accounts, coupons, orders, orderDelivery, products, productPublisher, productKnowledgeBase, productAutomation, productAutomationTrigger, productAutomationWorker, paymentEventWorker, productSync, credentials, apiKeyCredentials, openaiSettings, modelProviderRuntime, dashboard, messages, autoReply, autoReplyRepair, autoReplyAgentSettings, autoReplyActivity, redisRealtime, verificationRecoveryBridge, imOwnerServer, workspace, piSkills, workspaceCommands, workspaceRuntime, qrLogin, xianyu, xianyuItemDetail, objectStorage, xianyuIm,
+    config, store, auth, invites, apiKeys, notifications, notificationDispatchWorker, accounts, coupons, orders, orderDelivery, products, productPublisher, productKnowledgeBase, productAutomation, productAutomationTrigger, productAutomationWorker, paymentEventWorker, productSync, credentials, apiKeyCredentials, openaiSettings, modelProviderRuntime, dashboard, messages, autoReply, autoReplyRepair, autoReplyAgentSettings, autoReplyActivity, redisRealtime, verificationRecoveryBridge, imOwnerServer, workspace, piSkills, workspaceCommands, workspaceRuntime, qrLogin, xianyu, xianyuItemDetail, objectStorage, xianyuIm,
     server, verification, verificationRealtime, verificationBrowser, passwordLogin, passwordRelogin,
     async listen() {
       await verification?.coordinator.start();
@@ -607,6 +674,7 @@ export function createApp(config: AppConfig = loadConfig(), options: CreateAppOp
       if (passwordOwner && config.xianyuPasswordLoginEnabled !== false && config.xianyuQrMode === 'real') passwordRelogin.start();
     },
     async close() {
+      await notificationDispatchWorker.stop();
       await passwordLogin.close();
       await passwordRelogin.stop();
       await verificationRealtime?.close();
@@ -824,13 +892,19 @@ async function handleRequest(runtime: AppRuntime, request: IncomingMessage, resp
   } catch (error) {
     const serviceError = error instanceof ServiceError ? error : error instanceof VerificationError ? new ServiceError(error.statusCode, error.code, error.message) : error instanceof PiSkillError && error.code === 'FORBIDDEN' ? new ServiceError(403, 'FORBIDDEN', error.message) : undefined;
     const mapped = serviceError ?? new ServiceError(500, 'INTERNAL_ERROR', error instanceof Error ? error.message : 'internal error');
+    if (mapped.statusCode === 429 && mapped.details && typeof (mapped.details as { retryAfterSeconds?: unknown }).retryAfterSeconds === 'number') {
+      response.setHeader('Retry-After', String((mapped.details as { retryAfterSeconds: number }).retryAfterSeconds));
+    }
     const body = failure(ctx, mapped.statusCode, mapped.code, mapped.message, mapped.details);
     writeJson(response, body.statusCode, body.body);
   }
 }
 
 async function dispatch(runtime: AppRuntime, ctx: RequestContext, response: ServerResponse): Promise<{ statusCode: number; body: unknown } | undefined> {
-  const { auth, invites, accounts, coupons, orders, products, productAutomation, productSync, credentials, apiKeyCredentials, dashboard, messages, workspace, piSkills, store, config, xianyuIm, modelProviderRuntime } = runtime;
+  const { auth, invites, apiKeys, notifications, accounts, coupons, orders, products, productAutomation, productSync, credentials, apiKeyCredentials, dashboard, messages, workspace, piSkills, store, config, xianyuIm, modelProviderRuntime } = runtime;
+  if (ctx.path === '/api/v1/openapi.json' && ctx.method === 'GET') {
+    return { statusCode: 200, body: buildOpenApiSpec(config.publicWebUrl ?? '/') };
+  }
   if (ctx.path === '/healthz' && ctx.method === 'GET') {
     const health = await store.health();
     const redis = !config.redisUrl || !runtime.redisRealtime
@@ -881,15 +955,134 @@ async function dispatch(runtime: AppRuntime, ctx: RequestContext, response: Serv
 
   const authContext = ctx.path === '/api/v1/auth/logout' && ctx.method === 'POST'
     ? await auth.contextForLogout(ctx.cookies.session_id) : ctx.path.startsWith('/api/v1/verification-')
-      ? await auth.contextWithoutTouch(ctx.cookies.session_id) : await requireAuth(auth, ctx);
+      ? await auth.contextWithoutTouch(ctx.cookies.session_id) : await requireAuth(runtime, ctx);
   if (!authContext) throw new ServiceError(401, 'UNAUTHENTICATED', 'session required');
+  enforceApiKeyRouteAccess(authContext, ctx.method, ctx.path);
+  assertApiKeyAccountAllowed(authContext, optionalString(ctx.query.accountId) ?? optionalString(ctx.body.accountId));
+  if (ctx.path === '/api/v1/auth/api-keys' && ctx.method === 'GET') {
+    return { statusCode: 200, body: success(ctx, { items: await apiKeys.list(authContext.admin.id) }).body };
+  }
+  if (ctx.path === '/api/v1/auth/api-keys' && ctx.method === 'POST') {
+    await auth.validateCsrf(authContext, ctx.headers, ctx.cookies);
+    const created = await apiKeys.create({
+      adminId: authContext.admin.id,
+      name: String(ctx.body.name ?? ''),
+      scopes: Array.isArray(ctx.body.scopes) ? ctx.body.scopes.map(String) : [],
+      accountIds: Array.isArray(ctx.body.accountIds) ? ctx.body.accountIds.map(String) : undefined,
+      rateLimitRpm: ctx.body.rateLimitRpm === undefined ? undefined : Number(ctx.body.rateLimitRpm),
+      expiresInDays: ctx.body.expiresInDays === undefined ? undefined : Number(ctx.body.expiresInDays),
+      expiresAt: optionalString(ctx.body.expiresAt),
+      requestId: ctx.requestId,
+      traceId: ctx.traceId,
+    });
+    return { statusCode: 201, body: success(ctx, created).body };
+  }
+  const apiKeyMatch = ctx.path.match(/^\/api\/v1\/auth\/api-keys\/([^/]+)$/);
+  if (apiKeyMatch && ctx.method === 'PATCH') {
+    await auth.validateCsrf(authContext, ctx.headers, ctx.cookies);
+    const updated = await apiKeys.update({
+      adminId: authContext.admin.id,
+      keyId: decodeURIComponent(apiKeyMatch[1]),
+      name: ctx.body.name === undefined ? undefined : String(ctx.body.name),
+      scopes: Array.isArray(ctx.body.scopes) ? ctx.body.scopes.map(String) : undefined,
+      accountIds: ctx.body.accountIds === null ? null : Array.isArray(ctx.body.accountIds) ? ctx.body.accountIds.map(String) : undefined,
+      rateLimitRpm: ctx.body.rateLimitRpm === undefined ? undefined : Number(ctx.body.rateLimitRpm),
+      expiresAt: ctx.body.expiresAt === null ? null : optionalString(ctx.body.expiresAt),
+      requestId: ctx.requestId,
+      traceId: ctx.traceId,
+    });
+    return { statusCode: 200, body: success(ctx, { apiKey: updated }).body };
+  }
+  if (apiKeyMatch && ctx.method === 'DELETE') {
+    await auth.validateCsrf(authContext, ctx.headers, ctx.cookies);
+    const revoked = await apiKeys.revoke({ adminId: authContext.admin.id, keyId: decodeURIComponent(apiKeyMatch[1]), requestId: ctx.requestId, traceId: ctx.traceId });
+    return { statusCode: 200, body: success(ctx, { apiKey: revoked, revoked: true }).body };
+  }
   if (ctx.path === '/api/v1/auth/invites' && ctx.method === 'GET') return { statusCode:200, body: success(ctx, { items: await invites.list(authContext.admin.id) }).body };
   if (ctx.path === '/api/v1/auth/invites' && ctx.method === 'POST') { await auth.validateCsrf(authContext, ctx.headers, ctx.cookies); const result=await invites.create({adminId:authContext.admin.id,requestKey:String(ctx.body.requestKey ?? ''),days:Number(ctx.body.days ?? 7),requestId:ctx.requestId,traceId:ctx.traceId}); return {statusCode:201,body:success(ctx,{invite:{...result.invite,code:result.code}}).body}; }
   const inviteRevoke=ctx.path.match(/^\/api\/v1\/auth\/invites\/([^/]+)$/);
   if (inviteRevoke && ctx.method === 'DELETE') { await auth.validateCsrf(authContext, ctx.headers, ctx.cookies); await invites.delete(authContext.admin.id,decodeURIComponent(inviteRevoke[1]),ctx.body.purgeUser===true,ctx.requestId,ctx.traceId); return {statusCode:200,body:success(ctx,{deleted:true}).body}; }
   const inviteAction=ctx.path.match(/^\/api\/v1\/auth\/invites\/([^/]+)\/(enable|disable|renew)$/);
   if (inviteAction && ctx.method === 'POST') { await auth.validateCsrf(authContext,ctx.headers,ctx.cookies); const id=decodeURIComponent(inviteAction[1]); if(inviteAction[2]==='renew') return {statusCode:200,body:success(ctx,{expiresAt:await invites.renew(authContext.admin.id,id,Number(ctx.body.days??7),ctx.requestId,ctx.traceId)}).body}; await invites.setStatus(authContext.admin.id,id,inviteAction[2]==='enable'?'active':'disabled',ctx.requestId,ctx.traceId); return {statusCode:200,body:success(ctx,{updated:true}).body}; }
-  if (ctx.method !== 'GET' && ctx.method !== 'HEAD' && ctx.path !== '/api/v1/auth/logout') await auth.validateCsrf(authContext, ctx.headers, ctx.cookies);
+  if (ctx.method !== 'GET' && ctx.method !== 'HEAD' && ctx.path !== '/api/v1/auth/logout' && authContext.authMethod !== 'api_key') await auth.validateCsrf(authContext, ctx.headers, ctx.cookies);
+  if (ctx.path === '/api/v1/notifications/channels' && ctx.method === 'GET') {
+    return { statusCode: 200, body: success(ctx, { items: await notifications.listChannels(authContext.admin.id) }).body };
+  }
+  if (ctx.path === '/api/v1/notifications/channels' && ctx.method === 'POST') {
+    const channel = await notifications.createChannel({
+      adminId: authContext.admin.id,
+      name: String(ctx.body.name ?? ''),
+      kind: String(ctx.body.kind ?? ''),
+      enabled: ctx.body.enabled === undefined ? undefined : Boolean(ctx.body.enabled),
+      config: ctx.body.config && typeof ctx.body.config === 'object' && !Array.isArray(ctx.body.config) ? (ctx.body.config as Record<string, unknown>) : {},
+      secret: optionalString(ctx.body.secret),
+      eventTypes: Array.isArray(ctx.body.eventTypes) ? ctx.body.eventTypes.map(String) : [],
+      accountIds: Array.isArray(ctx.body.accountIds) ? ctx.body.accountIds.map(String) : undefined,
+      quietHours: ctx.body.quietHours && typeof ctx.body.quietHours === 'object' && !Array.isArray(ctx.body.quietHours) ? (ctx.body.quietHours as import('./notification-domain.js').NotificationQuietHours) : undefined,
+      requestId: ctx.requestId,
+      traceId: ctx.traceId,
+    });
+    return { statusCode: 201, body: success(ctx, { channel }).body };
+  }
+  const notificationChannelTestMatch = ctx.path.match(/^\/api\/v1\/notifications\/channels\/([^/]+)\/test$/);
+  if (notificationChannelTestMatch && ctx.method === 'POST') {
+    const outcome = await notifications.testChannel({
+      adminId: authContext.admin.id,
+      channelId: decodeURIComponent(notificationChannelTestMatch[1]),
+      requestId: ctx.requestId,
+      traceId: ctx.traceId,
+    });
+    return { statusCode: 200, body: success(ctx, outcome).body };
+  }
+  const notificationChannelMatch = ctx.path.match(/^\/api\/v1\/notifications\/channels\/([^/]+)$/);
+  if (notificationChannelMatch && ctx.method === 'PATCH') {
+    const channel = await notifications.updateChannel({
+      adminId: authContext.admin.id,
+      channelId: decodeURIComponent(notificationChannelMatch[1]),
+      name: ctx.body.name === undefined ? undefined : String(ctx.body.name),
+      enabled: ctx.body.enabled === undefined ? undefined : Boolean(ctx.body.enabled),
+      config: ctx.body.config && typeof ctx.body.config === 'object' && !Array.isArray(ctx.body.config) ? (ctx.body.config as Record<string, unknown>) : undefined,
+      secret: ctx.body.secret === null ? null : optionalString(ctx.body.secret),
+      eventTypes: Array.isArray(ctx.body.eventTypes) ? ctx.body.eventTypes.map(String) : undefined,
+      accountIds: ctx.body.accountIds === null ? null : Array.isArray(ctx.body.accountIds) ? ctx.body.accountIds.map(String) : undefined,
+      quietHours: ctx.body.quietHours === null ? null : ctx.body.quietHours && typeof ctx.body.quietHours === 'object' && !Array.isArray(ctx.body.quietHours) ? (ctx.body.quietHours as import('./notification-domain.js').NotificationQuietHours) : undefined,
+      requestId: ctx.requestId,
+      traceId: ctx.traceId,
+    });
+    return { statusCode: 200, body: success(ctx, { channel }).body };
+  }
+  if (notificationChannelMatch && ctx.method === 'DELETE') {
+    await notifications.deleteChannel({
+      adminId: authContext.admin.id,
+      channelId: decodeURIComponent(notificationChannelMatch[1]),
+      requestId: ctx.requestId,
+      traceId: ctx.traceId,
+    });
+    return { statusCode: 200, body: success(ctx, { deleted: true }).body };
+  }
+  if (ctx.path === '/api/v1/notifications/deliveries' && ctx.method === 'GET') {
+    const limit = ctx.query.limit === undefined ? undefined : Number(ctx.query.limit);
+    const items = await notifications.listDeliveries(authContext.admin.id, {
+      channelId: optionalString(ctx.query.channelId),
+      eventType: optionalString(ctx.query.eventType) as NotificationEventType | undefined,
+      status: optionalString(ctx.query.status) as NotificationDeliveryStatus | undefined,
+      limit: Number.isFinite(limit) ? limit : undefined,
+    });
+    return { statusCode: 200, body: success(ctx, { items }).body };
+  }
+  if (ctx.path === '/api/v1/notifications/inbox/poll' && ctx.method === 'POST') {
+    const limit = ctx.body.limit === undefined ? undefined : Number(ctx.body.limit);
+    const items = await notifications.pollInbox(authContext.admin.id, {
+      channelId: optionalString(ctx.body.channelId),
+      limit: Number.isFinite(limit) ? limit : undefined,
+    });
+    return { statusCode: 200, body: success(ctx, { items }).body };
+  }
+  if (ctx.path === '/api/v1/notifications/inbox/ack' && ctx.method === 'POST') {
+    const deliveryIds = Array.isArray(ctx.body.deliveryIds) ? ctx.body.deliveryIds.map(String) : [];
+    const acknowledged = await notifications.ackInbox(authContext.admin.id, deliveryIds);
+    return { statusCode: 200, body: success(ctx, { acknowledged }).body };
+  }
   if (ctx.path === '/api/v1/verification-sessions' || ctx.path.startsWith('/api/v1/verification-sessions/')) {
     if (!runtime.verification || !runtime.verificationRealtime) throw new ServiceError(503, 'VERIFICATION_DISABLED', '远程验证未启用');
     return verificationHttp(runtime.verification, runtime.verificationRealtime, ctx, authContext);
@@ -1179,12 +1372,14 @@ async function dispatch(runtime: AppRuntime, ctx: RequestContext, response: Serv
       void xianyuIm.listConversations(authContext.admin.id, query.accountId, undefined, query.limit).catch(() => undefined);
     }
     const result = await messages.listConversations(authContext.admin.id, query);
-    return { statusCode: 200, body: success(ctx, result).body };
+    const items = filterByApiKeyAccounts(authContext, result.items);
+    return { statusCode: 200, body: success(ctx, { ...result, items }).body };
   }
   const conversationReadMatch = ctx.path.match(/^\/api\/v1\/conversations\/([^/]+)\/read$/);
   if (conversationReadMatch && ctx.method === 'POST') {
     const conversationId = decodeURIComponent(conversationReadMatch[1]);
     const local = await messages.getConversation(authContext.admin.id, conversationId);
+    assertApiKeyAccountAllowed(authContext, local.accountId);
     const result = await xianyuIm.markConversationRead(authContext.admin.id, local.accountId, conversationId, ctx.requestId, ctx.traceId);
     return { statusCode: 200, body: success(ctx, result).body };
   }
@@ -1430,7 +1625,8 @@ async function dispatch(runtime: AppRuntime, ctx: RequestContext, response: Serv
   }
 
   if (ctx.path === '/api/v1/accounts/risk-notifications' && ctx.method === 'GET') {
-    return { statusCode: 200, body: success(ctx, { items: await store.listRiskNotifications(authContext.admin.id) }).body };
+    const items = filterByApiKeyAccounts(authContext, await store.listRiskNotifications(authContext.admin.id));
+    return { statusCode: 200, body: success(ctx, { items }).body };
   }
   const riskNotificationMatch = ctx.path.match(/^\/api\/v1\/accounts\/risk-notifications\/([0-9a-f-]+)\/read$/i);
   if (riskNotificationMatch && ctx.method === 'POST') {
@@ -1439,8 +1635,9 @@ async function dispatch(runtime: AppRuntime, ctx: RequestContext, response: Serv
   const accountMatch = ctx.path.match(/^\/api\/v1\/accounts\/([^/]+)(?:\/(scopes|connection|connection\/verify))?$/);
   if (ctx.path === '/api/v1/accounts' && ctx.method === 'GET') {
     const page = await accounts.list(authContext.admin.id, parseAccountListQuery(ctx.query));
-    const items = await accountOverviews(page.items, authContext.admin.id, runtime.autoReplyAgentSettings);
-    return { statusCode: 200, body: success(ctx, { ...page, items }).body };
+    const scopedItems = filterByApiKeyAccounts(authContext, page.items, 'id');
+    const items = await accountOverviews(scopedItems, authContext.admin.id, runtime.autoReplyAgentSettings);
+    return { statusCode: 200, body: success(ctx, { ...page, items, total: authContext.restrictedAccountIds ? items.length : page.total }).body };
   }
   if (ctx.path === '/api/v1/accounts' && ctx.method === 'POST') {
     const result = await mutation(runtime, ctx, authContext, undefined, async () => {
@@ -1451,6 +1648,7 @@ async function dispatch(runtime: AppRuntime, ctx: RequestContext, response: Serv
   }
   if (accountMatch) {
     const accountId = decodeURIComponent(accountMatch[1]);
+    assertApiKeyAccountAllowed(authContext, accountId);
     if (!accountMatch[2] && ctx.method === 'GET') {
       const account = await accounts.get(authContext.admin.id, accountId);
       const [overview] = await accountOverviews([account], authContext.admin.id, runtime.autoReplyAgentSettings);
@@ -1556,7 +1754,9 @@ async function dispatch(runtime: AppRuntime, ctx: RequestContext, response: Serv
   }
 
   if (ctx.path === '/api/v1/orders' && ctx.method === 'GET') {
-    return { statusCode: 200, body: success(ctx, await orders.list(authContext.admin.id, parseOrderListQuery(ctx.query))).body };
+    const page = await orders.list(authContext.admin.id, parseOrderListQuery(ctx.query));
+    const items = filterByApiKeyAccounts(authContext, page.items);
+    return { statusCode: 200, body: success(ctx, { ...page, items, total: authContext.restrictedAccountIds ? items.length : page.total }).body };
   }
   if (ctx.path === '/api/v1/orders/refresh' && ctx.method === 'POST') {
     const accountId = optionalString(ctx.body.accountId);
@@ -1573,10 +1773,25 @@ async function dispatch(runtime: AppRuntime, ctx: RequestContext, response: Serv
       return { statusCode: 200, body: success(ctx, preview).body };
     }
     if (action === 'deliver' && ctx.method === 'POST') {
-      return mutation(runtime, ctx, authContext, accountId, async () => success(ctx, await runtime.orderDelivery.deliver({ adminId: authContext.admin.id, accountId, orderNo, deliveryType: optionalString(ctx.body.deliveryType) as import('./domain.js').OrderDeliveryType | undefined, couponBatchIds: Array.isArray(ctx.body.couponBatchIds) ? ctx.body.couponBatchIds.filter((value): value is string => typeof value === 'string') : undefined, trackingRef: optionalString(ctx.body.trackingRef), tradeText: optionalString(ctx.body.tradeText), idempotencyKey: requireIdempotencyKey(ctx), requestId: ctx.requestId, traceId: ctx.traceId })));
+      return mutation(runtime, ctx, authContext, accountId, async () => {
+        const result = await runtime.orderDelivery.deliver({ adminId: authContext.admin.id, accountId, orderNo, deliveryType: optionalString(ctx.body.deliveryType) as import('./domain.js').OrderDeliveryType | undefined, couponBatchIds: Array.isArray(ctx.body.couponBatchIds) ? ctx.body.couponBatchIds.filter((value): value is string => typeof value === 'string') : undefined, trackingRef: optionalString(ctx.body.trackingRef), tradeText: optionalString(ctx.body.tradeText), idempotencyKey: requireIdempotencyKey(ctx, authContext), requestId: ctx.requestId, traceId: ctx.traceId });
+        if (result.record?.status === 'failed' || result.record?.status === 'unknown') {
+          void notifications.publishEvent({
+            adminId: authContext.admin.id,
+            accountId,
+            eventType: 'delivery.failed',
+            severity: 'high',
+            dedupeKey: `delivery:failed:${accountId}:${orderNo}:${result.record.id}`,
+            title: `【发货异常】订单 ${orderNo} 交付状态：${result.record.status}`,
+            bodyMarkdown: `订单 ${orderNo} 自动/手动交付未完成（${result.record.status}），原因：${result.record.failureMessage ?? result.record.failureCode ?? '请检查库存或连接状态'}`,
+            payload: { accountId, orderNo, deliveryRecordId: result.record.id, status: result.record.status, ...(config.publicWebUrl ? { url: `${config.publicWebUrl}/orders` } : {}) },
+          }).catch(() => undefined);
+        }
+        return success(ctx, result);
+      });
     }
     if (action === 'retry' && ctx.method === 'POST') {
-      return mutation(runtime, ctx, authContext, accountId, async () => success(ctx, await runtime.orderDelivery.retry({ adminId: authContext.admin.id, accountId, orderNo, idempotencyKey: requireIdempotencyKey(ctx), requestId: ctx.requestId, traceId: ctx.traceId })));
+      return mutation(runtime, ctx, authContext, accountId, async () => success(ctx, await runtime.orderDelivery.retry({ adminId: authContext.admin.id, accountId, orderNo, idempotencyKey: requireIdempotencyKey(ctx, authContext), requestId: ctx.requestId, traceId: ctx.traceId })));
     }
     if (action === 'cancel' && ctx.method === 'POST') {
       return mutation(runtime, ctx, authContext, accountId, async () => success(ctx, await runtime.orderDelivery.cancel({ adminId: authContext.admin.id, accountId, orderNo, requestId: ctx.requestId, traceId: ctx.traceId })));
@@ -1584,12 +1799,15 @@ async function dispatch(runtime: AppRuntime, ctx: RequestContext, response: Serv
   }
   const orderDetailMatch = ctx.path.match(/^\/api\/v1\/orders\/([^/]+)$/);
   if (orderDetailMatch && ctx.method === 'GET') {
-    return { statusCode: 200, body: success(ctx, await orders.get({ adminId: authContext.admin.id, orderNo: decodeURIComponent(orderDetailMatch[1]), accountId: optionalString(ctx.query.accountId) })).body };
+    const detail = await orders.get({ adminId: authContext.admin.id, orderNo: decodeURIComponent(orderDetailMatch[1]), accountId: optionalString(ctx.query.accountId) });
+    assertApiKeyAccountAllowed(authContext, detail.accountId);
+    return { statusCode: 200, body: success(ctx, detail).body };
   }
 
   if (ctx.path === '/api/v1/coupons/batches' && ctx.method === 'GET') {
     const result = await coupons.list(authContext.admin.id, parseCouponBatchListQuery(ctx.query));
-    return { statusCode: 200, body: success(ctx, result).body };
+    const items = filterByApiKeyAccounts(authContext, result.items);
+    return { statusCode: 200, body: success(ctx, { ...result, items, total: authContext.restrictedAccountIds ? items.length : result.total }).body };
   }
   if (ctx.path === '/api/v1/coupons/batches' && ctx.method === 'POST') {
     const accountId = String(ctx.body.accountId ?? '');
@@ -1784,10 +2002,12 @@ async function dispatch(runtime: AppRuntime, ctx: RequestContext, response: Serv
   }
   if (ctx.path === '/api/v1/products' && ctx.method === 'GET') {
     const result = await products.list(authContext.admin.id, parseProductListQuery(ctx.query));
-    return { statusCode: 200, body: success(ctx, toProductListView(result)).body };
+    const items = filterByApiKeyAccounts(authContext, result.items);
+    return { statusCode: 200, body: success(ctx, toProductListView({ ...result, items, total: authContext.restrictedAccountIds ? items.length : result.total })).body };
   }
   if (productMatch && ctx.method === 'GET') {
     const product = await products.get(authContext.admin.id, decodeURIComponent(productMatch[1]));
+    assertApiKeyAccountAllowed(authContext, product.accountId);
     return { statusCode: 200, body: success(ctx, toProductView(product)).body };
   }
   if (productMatch && ctx.method === 'PATCH') {
@@ -1803,7 +2023,35 @@ async function dispatch(runtime: AppRuntime, ctx: RequestContext, response: Serv
   return { statusCode: 404, body: failure(ctx, 404, 'NOT_FOUND', 'route not found').body };
 }
 
-async function requireAuth(auth: AuthService, ctx: RequestContext): Promise<AuthContext> { const context = await auth.contextFromSession(ctx.cookies.session_id); if (!context) throw new ServiceError(401, 'UNAUTHENTICATED', 'session required'); return context; }
+async function requireAuth(runtime: AppRuntime, ctx: RequestContext): Promise<AuthContext> {
+  const bearer = extractBearerToken(ctx.headers.authorization);
+  if (bearer) {
+    const clientIp = optionalString(ctx.headers['x-forwarded-for']?.split(',')[0]) ?? undefined;
+    const authenticated = await runtime.apiKeys.authenticateBearer(bearer, clientIp);
+    const now = new Date().toISOString();
+    return {
+      admin: authenticated.admin,
+      session: {
+        id: `apikey:${authenticated.keyId}`,
+        adminId: authenticated.admin.id,
+        issuedAt: now,
+        lastSeenAt: now,
+        expiresAt: new Date(Date.now() + 60_000).toISOString(),
+        csrfTokenHash: '',
+      },
+      csrfToken: '',
+      scopes: authenticated.accountScopes,
+      authMethod: 'api_key',
+      apiKeyId: authenticated.keyId,
+      apiKeyPrefix: authenticated.keyPrefix,
+      apiKeyScopes: authenticated.scopes,
+      restrictedAccountIds: authenticated.restrictedAccountIds,
+    };
+  }
+  const context = await runtime.auth.contextFromSession(ctx.cookies.session_id);
+  if (!context) throw new ServiceError(401, 'UNAUTHENTICATED', 'session required');
+  return { ...context, authMethod: 'session' };
+}
 
 async function buildOpenAiRuntimeView(runtime: AppRuntime, adminId: string, accountId: string): Promise<Record<string, unknown>> {
   // Persisted configuration is the source of truth for the settings page.
@@ -2007,9 +2255,17 @@ function writeWsFrame(socket: Duplex, payload: string): void {
   socket.write(Buffer.concat([header, body]));
 }
 
-function requireIdempotencyKey(ctx: RequestContext): string { const key = ctx.headers['idempotency-key']; if (!key) throw new ServiceError(400, 'VALIDATION_FAILED', 'Idempotency-Key header is required'); return key; }
+function requireIdempotencyKey(ctx: RequestContext, authContext?: AuthContext): string {
+  const key = ctx.headers['idempotency-key'];
+  if (!key) {
+    if (authContext?.authMethod === 'api_key') return ctx.requestId;
+    throw new ServiceError(400, 'VALIDATION_FAILED', 'Idempotency-Key header is required');
+  }
+  return key;
+}
 async function mutation(runtime: AppRuntime, ctx: RequestContext, authContext: AuthContext, accountId: string | undefined, handler: () => Promise<{ statusCode: number; body: unknown }>): Promise<{ statusCode: number; body: unknown }> {
-  const key = requireIdempotencyKey(ctx);
+  assertApiKeyAccountAllowed(authContext, accountId);
+  const key = requireIdempotencyKey(ctx, authContext);
   const scope = `${authContext.admin.id}:${accountId ?? 'global'}:${ctx.method}:${ctx.path}`;
   const result = await idempotent(runtime.store, { scope, key, fingerprint: fingerprint(ctx.method, ctx.path, { body: ctx.body, ifMatchVersion: ctx.headers['if-match-version'] ?? null }), traceId: ctx.traceId, handler });
   return { statusCode: result.statusCode, body: result.body };

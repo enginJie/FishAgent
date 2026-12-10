@@ -14,22 +14,30 @@ import type { ProviderModelsVM } from '../model-provider-api';
 import { Button } from '../../../shared/ui/Button';
 import { InputField } from '../../../shared/ui/InputField';
 import { InvitePanel } from './InvitePanel';
+import { ApiKeysPanel } from './ApiKeysPanel';
+import { NotificationChannelsPanel } from './NotificationChannelsPanel';
+import { createMockApiKeysApi, type ApiKeysApi } from '../api-keys-api';
+import { createMockNotificationsApi, type NotificationsApi } from '../notifications-api';
 import './settings.css';
 
-type TabKey = 'autoReply' | 'model' | 'invites';
+type TabKey = 'autoReply' | 'model' | 'notifications' | 'apiKeys' | 'invites';
 
 const tabs: Array<{ id: TabKey; label: string; mobileLabel: string; meta: string }> = [
   { id: 'autoReply', label: '自动回复 Agent', mobileLabel: 'Agent', meta: 'Buyer Agent' },
   { id: 'model', label: 'OpenAI API', mobileLabel: '模型', meta: 'ModelClient' },
+  { id: 'notifications', label: '微信与通知', mobileLabel: '通知', meta: '微工作台 · Hermes' },
+  { id: 'apiKeys', label: '开放 API 与 MCP', mobileLabel: 'API', meta: 'Bearer Key' },
   { id: 'invites', label: '邀请码管理', mobileLabel: '邀请码', meta: 'Admin Only' },
 ];
 
-export function SettingsPage({ adminRole, inviteApi, api: providedApi, agentApi: providedAgentApi, openaiApi: providedOpenaiApi, modelApi: providedModelApi }: { adminRole?: string; inviteApi: InviteApi; api?: CredentialApi; agentApi?: AutoReplyAgentSettingsApi; openaiApi?: OpenAISettingsApi; modelApi?: ModelProviderApi }) {
+export function SettingsPage({ adminRole, inviteApi, api: providedApi, agentApi: providedAgentApi, openaiApi: providedOpenaiApi, modelApi: providedModelApi, apiKeysApi: providedApiKeysApi, notificationsApi: providedNotificationsApi }: { adminRole?: string; inviteApi: InviteApi; api?: CredentialApi; agentApi?: AutoReplyAgentSettingsApi; openaiApi?: OpenAISettingsApi; modelApi?: ModelProviderApi; apiKeysApi?: ApiKeysApi; notificationsApi?: NotificationsApi }) {
   const { accounts, accountsLoading, accountsError, currentAccountId, setCurrentAccountId } = useAccountContext();
   const api = useMemo(() => providedApi ?? createCredentialApiFromRuntime(), [providedApi]);
   const agentApi = useMemo(() => resolveRuntimeApi(providedAgentApi, createMockAutoReplyAgentSettingsApi, 'AUTO_REPLY_AGENT_API_NOT_PROVIDED'), [providedAgentApi]);
   const openaiApi = useMemo(() => resolveRuntimeApi(providedOpenaiApi, createMockOpenAISettingsApi, 'OPENAI_SETTINGS_API_NOT_PROVIDED'), [providedOpenaiApi]);
   const modelApi = useMemo(() => providedModelApi ?? createEmptyModelProviderApi(), [providedModelApi]);
+  const apiKeysApi = useMemo(() => resolveRuntimeApi(providedApiKeysApi, createMockApiKeysApi, 'API_KEYS_API_NOT_PROVIDED'), [providedApiKeysApi]);
+  const notificationsApi = useMemo(() => resolveRuntimeApi(providedNotificationsApi, createMockNotificationsApi, 'NOTIFICATIONS_API_NOT_PROVIDED'), [providedNotificationsApi]);
   const [activeTab, setActiveTab] = useState<TabKey>('autoReply');
   const [editor, setEditor] = useState<'create' | 'edit' | 'rotate' | null>(null);
   const [selectedCredential, setSelectedCredential] = useState<CredentialRefVM | undefined>();
@@ -57,11 +65,21 @@ export function SettingsPage({ adminRole, inviteApi, api: providedApi, agentApi:
           {tabs.filter((tab) => tab.id !== 'invites' || adminRole === 'admin').map((tab) => <button key={tab.id} type="button" className={activeTab === tab.id ? 'active' : ''} onClick={() => setActiveTab(tab.id)}><span className="settings-tab-label">{tab.label}</span><span className="settings-tab-mobile-label">{tab.mobileLabel}</span><small>{tab.meta}</small></button>)}
         </aside>
         <div className="settings-active">
-          {activeTab === 'invites' ? <InvitePanel api={inviteApi} /> : accountsLoading || accountsError || !currentAccountId ? <AccountContextState /> : activeTab === 'autoReply' ? <AutoReplyAgentPanel key={currentAccountId ?? ""} controller={agentController} accountName={selectedAccount?.displayName} accountId={currentAccountId} /> : <OpenAISettingsPanel key={currentAccountId ?? ""} accountId={currentAccountId ?? ''} accountName={selectedAccount?.displayName} api={openaiApi} modelApi={modelApi} accountsLoading={accountsLoading} accountsError={accountsError} />}
+          {activeTab === 'invites'
+            ? <InvitePanel api={inviteApi} />
+            : activeTab === 'notifications'
+              ? <NotificationChannelsPanel api={notificationsApi} />
+              : activeTab === 'apiKeys'
+                ? <ApiKeysPanel api={apiKeysApi} accounts={accounts} />
+                : accountsLoading || accountsError || !currentAccountId
+                  ? <AccountContextState />
+                  : activeTab === 'autoReply'
+                    ? <AutoReplyAgentPanel key={currentAccountId ?? ""} controller={agentController} accountName={selectedAccount?.displayName} accountId={currentAccountId} />
+                    : <OpenAISettingsPanel key={currentAccountId ?? ""} accountId={currentAccountId ?? ''} accountName={selectedAccount?.displayName} api={openaiApi} modelApi={modelApi} accountsLoading={accountsLoading} accountsError={accountsError} />}
         </div>
       </div>
       {editor && <CredentialEditor mode={editor} accountId={currentAccountId ?? ''} credential={selectedCredential} onClose={() => { setEditor(null); setSelectedCredential(undefined); }} onCreate={controller.create} onUpdate={controller.update} onRotate={controller.rotate} />}
-      <nav className="settings-mobile-bottom" aria-label="移动端设置导航">{tabs.filter((tab) => tab.id !== 'invites' || adminRole === 'admin').slice(0, 4).map((tab) => <button key={tab.id} type="button" className={activeTab === tab.id ? 'active' : ''} onClick={() => setActiveTab(tab.id)}><span>{tab.id === 'model' ? '◌' : tab.id === 'invites' ? '✦' : '≡'}</span><small>{tab.mobileLabel}</small></button>)}</nav>
+      <nav className="settings-mobile-bottom" aria-label="移动端设置导航">{tabs.filter((tab) => tab.id !== 'invites' || adminRole === 'admin').map((tab) => <button key={tab.id} type="button" className={activeTab === tab.id ? 'active' : ''} onClick={() => setActiveTab(tab.id)}><span>{tab.id === 'model' ? '◌' : tab.id === 'invites' ? '✦' : tab.id === 'notifications' ? '◎' : tab.id === 'apiKeys' ? '⌘' : '≡'}</span><small>{tab.mobileLabel}</small></button>)}</nav>
     </section>
   );
 }
@@ -126,6 +144,8 @@ function ReferencePanel({ tab }: { tab: TabKey }) {
   const content: Record<Exclude<TabKey, 'credentials'>, { title: string; description: string; rows: Array<[string, string, string]> }> = {
     autoReply: { title: '自动回复 Agent', description: '买家侧 Agent 配置已独立保存，保存后下一条消息读取最新配置。', rows: [['配置范围', '买家侧自动回复', '独立'], ['工具权限', '四个只读工具', '受控'], ['发送模式', '模拟发送 / 白名单真实发送', '策略'] ] },
     model: { title: 'OpenAI API 兼容模型配置', description: 'ModelClient 只消费 CredentialRef，不在页面回显明文 API Key。', rows: [['当前配置', 'openai-compatible / primary', '已脱敏'], ['Secret', 'secret_store_ref:model_api_key_primary', '不可查看'], ['生效规则', '保存后由运行时读取引用', '受控'] ] },
+    notifications: { title: '微信与事件通知', description: '支持企业微信微工作台秒推卡片、Hermes 收件箱与签名 Webhook。', rows: [['微工作台', '个人微信插件免装 App', '主通道'], ['Hermes', 'MCP 收件箱拉取确认', '双向交互'], ['安全边界', '密钥 AES 加密不回显', '已脱敏']] },
+    apiKeys: { title: '开放 API 与 MCP 密钥', description: '通过 Bearer API Key 提供细粒度 Scope 与账号范围收敛鉴权。', rows: [['鉴权方式', 'Authorization: Bearer fa_live_...', '受控'], ['权限模型', '最小 Scope + 账号交集', '强隔离'], ['限流保护', '按 Key 每分钟 RPM 限流', '策略']] },
     invites: { title: '安全输出校验', description: '买家输入按不可信内容处理，凭证、Cookie 和内部配置永不进入买家链路。', rows: [['Prompt Injection', '拦截', '高优先级'], ['凭证泄露', '拦截', '高优先级'], ['非订单交付', '按订单条件校验', '策略'] ] },
   };
   const panel = content[tab];
