@@ -70,6 +70,13 @@ export function buildOpenApiSpec(serverUrl = '/'): Record<string, unknown> {
       '/api/v1/openapi.json': {
         get: { summary: '获取 OpenAPI 3.1 规范', security: [], responses: { '200': { description: 'OpenAPI JSON' } } },
       },
+      '/mcp': {
+        post: {
+          summary: 'FishAgent 原生 MCP Server（Streamable HTTP，无状态）',
+          description: '支持 Hermes Agent、Claude Desktop、Cursor 等标准 MCP Client 通过 Authorization: Bearer fa_live_... API Key 挂载。',
+          responses: { '200': { description: 'JSON-RPC 2.0 MCP response' }, '401': { description: 'Missing or invalid API key' } },
+        },
+      },
       '/api/v1/accounts': {
         get: { summary: '列出授权闲鱼账号与健康概览', 'x-required-scope': 'accounts:read', responses: { '200': { description: 'Account list' } } },
       },

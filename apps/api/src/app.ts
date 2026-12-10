@@ -83,6 +83,7 @@ import { PostgresNotificationRepository } from './notification-postgres.js';
 import { NotificationAdapters } from './notification-adapters.js';
 import { NotificationDispatchWorker } from './notification-dispatch-worker.js';
 import type { NotificationDeliveryStatus, NotificationEventType } from './notification-domain.js';
+import { MCP_HTTP_PATH, handleMcpHttpRequest } from './mcp-http.js';
 
 export interface AppRuntime {
   config: AppConfig;
@@ -883,6 +884,10 @@ async function handleRequest(runtime: AppRuntime, request: IncomingMessage, resp
     if (url.pathname === IM_OWNER_RPC_PATH) {
       if (!runtime.imOwnerServer) { writeJson(response, 503, { ok: false, error: { code: 'XIANYU_IM_OWNER_UNAVAILABLE', statusCode: 503 } }); return; }
       await runtime.imOwnerServer.handle(request, response);
+      return;
+    }
+    if (url.pathname === MCP_HTTP_PATH) {
+      await handleMcpHttpRequest(runtime, request, response);
       return;
     }
     if (method === 'OPTIONS') { response.statusCode = 204; response.end(); return; }

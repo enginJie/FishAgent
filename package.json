@@ -42,6 +42,8 @@
     "typecheck:web": "npm --workspace apps/web run typecheck",
     "start:api": "npm --workspace apps/api run start",
     "start:worker": "npm --workspace apps/api run worker",
+    "mcp:stdio": "npm --workspace apps/api run mcp:stdio",
+    "test:mcp": "npm --workspace apps/api run test:mcp",
     "test:e2e:chrome": "npm --workspace apps/web run test:e2e:chrome",
     "test:e2e:chrome:dashboard": "npm --workspace apps/web run test:e2e:chrome:dashboard",
     "test:e2e:chrome:dashboard:fullchain": "npm --workspace apps/web run test:e2e:chrome:dashboard:fullchain",
