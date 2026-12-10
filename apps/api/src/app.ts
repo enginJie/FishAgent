@@ -84,6 +84,13 @@ import { NotificationAdapters } from './notification-adapters.js';
 import { NotificationDispatchWorker } from './notification-dispatch-worker.js';
 import type { NotificationDeliveryStatus, NotificationEventType } from './notification-domain.js';
 import { MCP_HTTP_PATH, handleMcpHttpRequest } from './mcp-http.js';
+import { MarketService } from './market-service.js';
+import { MemoryMarketRepository } from './market-repository.js';
+import { PostgresMarketRepository } from './market-postgres.js';
+import { MarketDealEvaluator } from './market-deal-evaluator.js';
+import { MarketMonitorWorker } from './market-monitor-worker.js';
+import { XianyuMarketSearchAdapter, type MarketSearchPort } from './xianyu-market-search.js';
+import type { MarketAiEvalStatus, MarketItemStatus, MarketWatchRuleType } from './market-domain.js';
 
 export interface AppRuntime {
   config: AppConfig;
@@ -93,6 +100,8 @@ export interface AppRuntime {
   apiKeys: ApiKeyService;
   notifications: NotificationService;
   notificationDispatchWorker: NotificationDispatchWorker;
+  market: MarketService;
+  marketMonitorWorker: MarketMonitorWorker;
   accounts: AccountService;
   coupons: CouponService;
   orders: OrderService;
@@ -147,6 +156,8 @@ export interface CreateAppOptions {
   passwordTransport?: PasswordLoginTransport;
   passwordRepository?: PasswordLoginRepository;
   notificationFetch?: typeof fetch;
+  marketSearchPort?: MarketSearchPort;
+  marketModelClientResolver?: (adminId: string, accountId: string) => Promise<ModelClient | undefined>;
 }
 
 export function createApp(config: AppConfig = loadConfig(), options: CreateAppOptions = {}): AppRuntime {
@@ -176,6 +187,7 @@ export function createApp(config: AppConfig = loadConfig(), options: CreateAppOp
   const notificationDispatchWorker = new NotificationDispatchWorker(notificationRepository, notifications, {
     onError: (error) => console.error(JSON.stringify({ component: 'notification-dispatch-worker', event: 'poll_failed', error: error instanceof Error ? error.message : String(error) })),
   });
+  let market!: MarketService;
   const accounts = new AccountService(store, async (input) => {
     const auditId = createId();
     await store.recordAudit({ id: auditId, actorType: 'admin', actorId: input.actorId, action: input.action, targetRef: input.targetRef, requestId: input.requestId, traceId: input.traceId, payloadDigest: digestJson(input.payload), accountId: input.accountId, createdAt: new Date().toISOString() });
@@ -183,6 +195,7 @@ export function createApp(config: AppConfig = loadConfig(), options: CreateAppOp
   }, async (resources) => {
     await apiKeys.removeAccountReference(resources.accountId);
     await notifications.removeAccountReference(resources.accountId);
+    await market?.detachAccount(resources.accountId);
     await passwordLogin.forgetAccount(resources.accountId);
     qrLogin.forgetSessions(resources.loginSessionIds);
     await verification?.cancel(resources.accountId);
@@ -549,6 +562,21 @@ export function createApp(config: AppConfig = loadConfig(), options: CreateAppOp
   };
   const productPublisher = new ProductPublishService(xianyu, products, resolveAccountModelClient, productAudit);
   const productKnowledgeBase = new ProductKnowledgeBaseService(store, products, resolveAccountModelClient, productAudit);
+  const marketRepository = store instanceof PostgresStore ? new PostgresMarketRepository(store.pool) : new MemoryMarketRepository();
+  const marketSearchPort = options.marketSearchPort ?? new XianyuMarketSearchAdapter(xianyu);
+  const marketDealEvaluator = new MarketDealEvaluator(
+    options.marketModelClientResolver ?? (async (adminId, accountId) => {
+      try {
+        return await resolveAccountModelClient(adminId, accountId) ?? modelClient;
+      } catch {
+        return modelClient;
+      }
+    }),
+  );
+  market = new MarketService(marketRepository, store, marketSearchPort, marketDealEvaluator, notifications, products, undefined, { publicWebUrl: config.publicWebUrl });
+  const marketMonitorWorker = new MarketMonitorWorker(marketRepository, market, {
+    onError: (error) => console.error(JSON.stringify({ component: 'market-monitor-worker', event: 'poll_failed', error: error instanceof Error ? error.message : String(error) })),
+  });
   const xianyuItemDetail = new XianyuItemDetailService(store, xianyu, objectStorage, async (input) => {
     const auditId = createId();
     await store.recordAudit({ id: auditId, actorType: 'admin', actorId: input.actorId, action: input.action, targetRef: input.targetRef, requestId: input.requestId, traceId: input.traceId, payloadDigest: digestJson(input.payload), accountId: input.accountId, createdAt: new Date().toISOString() });
@@ -664,7 +692,7 @@ export function createApp(config: AppConfig = loadConfig(), options: CreateAppOp
 
   const server = createServer((request, response) => { void handleRequest(runtime, request, response); });
   const runtime: AppRuntime = {
-    config, store, auth, invites, apiKeys, notifications, notificationDispatchWorker, accounts, coupons, orders, orderDelivery, products, productPublisher, productKnowledgeBase, productAutomation, productAutomationTrigger, productAutomationWorker, paymentEventWorker, productSync, credentials, apiKeyCredentials, openaiSettings, modelProviderRuntime, dashboard, messages, autoReply, autoReplyRepair, autoReplyAgentSettings, autoReplyActivity, redisRealtime, verificationRecoveryBridge, imOwnerServer, workspace, piSkills, workspaceCommands, workspaceRuntime, qrLogin, xianyu, xianyuItemDetail, objectStorage, xianyuIm,
+    config, store, auth, invites, apiKeys, notifications, notificationDispatchWorker, market, marketMonitorWorker, accounts, coupons, orders, orderDelivery, products, productPublisher, productKnowledgeBase, productAutomation, productAutomationTrigger, productAutomationWorker, paymentEventWorker, productSync, credentials, apiKeyCredentials, openaiSettings, modelProviderRuntime, dashboard, messages, autoReply, autoReplyRepair, autoReplyAgentSettings, autoReplyActivity, redisRealtime, verificationRecoveryBridge, imOwnerServer, workspace, piSkills, workspaceCommands, workspaceRuntime, qrLogin, xianyu, xianyuItemDetail, objectStorage, xianyuIm,
     server, verification, verificationRealtime, verificationBrowser, passwordLogin, passwordRelogin,
     async listen() {
       await verification?.coordinator.start();
@@ -675,6 +703,7 @@ export function createApp(config: AppConfig = loadConfig(), options: CreateAppOp
       if (passwordOwner && config.xianyuPasswordLoginEnabled !== false && config.xianyuQrMode === 'real') passwordRelogin.start();
     },
     async close() {
+      await marketMonitorWorker.stop();
       await notificationDispatchWorker.stop();
       await passwordLogin.close();
       await passwordRelogin.stop();
@@ -906,7 +935,7 @@ async function handleRequest(runtime: AppRuntime, request: IncomingMessage, resp
 }
 
 async function dispatch(runtime: AppRuntime, ctx: RequestContext, response: ServerResponse): Promise<{ statusCode: number; body: unknown } | undefined> {
-  const { auth, invites, apiKeys, notifications, accounts, coupons, orders, products, productAutomation, productSync, credentials, apiKeyCredentials, dashboard, messages, workspace, piSkills, store, config, xianyuIm, modelProviderRuntime } = runtime;
+  const { auth, invites, apiKeys, notifications, market, accounts, coupons, orders, products, productAutomation, productSync, credentials, apiKeyCredentials, dashboard, messages, workspace, piSkills, store, config, xianyuIm, modelProviderRuntime } = runtime;
   if (ctx.path === '/api/v1/openapi.json' && ctx.method === 'GET') {
     return { statusCode: 200, body: buildOpenApiSpec(config.publicWebUrl ?? '/') };
   }
@@ -1087,6 +1116,178 @@ async function dispatch(runtime: AppRuntime, ctx: RequestContext, response: Serv
     const deliveryIds = Array.isArray(ctx.body.deliveryIds) ? ctx.body.deliveryIds.map(String) : [];
     const acknowledged = await notifications.ackInbox(authContext.admin.id, deliveryIds);
     return { statusCode: 200, body: success(ctx, { acknowledged }).body };
+  }
+
+  const accountMarketPolicyMatch = ctx.path.match(/^\/api\/v1\/accounts\/([^/]+)\/market-policy$/);
+  if (accountMarketPolicyMatch) {
+    const accountId = decodeURIComponent(accountMarketPolicyMatch[1]);
+    assertApiKeyAccountAllowed(authContext, accountId);
+    if (ctx.method === 'GET') {
+      return { statusCode: 200, body: success(ctx, { policy: await market.getAccountPolicy(authContext.admin.id, accountId) }).body };
+    }
+    if (ctx.method === 'PATCH') {
+      const policy = await market.updateAccountPolicy({
+        adminId: authContext.admin.id,
+        accountId,
+        allowMarketScan: ctx.body.allowMarketScan === undefined ? undefined : Boolean(ctx.body.allowMarketScan),
+        clearCooldown: ctx.body.clearCooldown === true,
+        requestId: ctx.requestId,
+        traceId: ctx.traceId,
+      });
+      return { statusCode: 200, body: success(ctx, { policy }).body };
+    }
+  }
+
+  if (ctx.path === '/api/v1/market/rules' && ctx.method === 'GET') {
+    const enabled = ctx.query.enabled === undefined ? undefined : ctx.query.enabled === 'true';
+    const items = await market.listRules(authContext.admin.id, { enabled });
+    return { statusCode: 200, body: success(ctx, { items }).body };
+  }
+  if (ctx.path === '/api/v1/market/rules' && ctx.method === 'POST') {
+    const monitorAccountId = String(ctx.body.monitorAccountId ?? '');
+    assertApiKeyAccountAllowed(authContext, monitorAccountId);
+    const rule = await market.createRule({
+      adminId: authContext.admin.id,
+      monitorAccountId,
+      name: String(ctx.body.name ?? ''),
+      ruleType: String(ctx.body.ruleType ?? 'keyword_search') as MarketWatchRuleType,
+      enabled: ctx.body.enabled === undefined ? undefined : Boolean(ctx.body.enabled),
+      queryKeyword: optionalString(ctx.body.queryKeyword),
+      excludeKeywords: Array.isArray(ctx.body.excludeKeywords) ? ctx.body.excludeKeywords.map(String) : undefined,
+      targetItemId: optionalString(ctx.body.targetItemId),
+      minPriceMinor: ctx.body.minPriceMinor === undefined ? undefined : Number(ctx.body.minPriceMinor),
+      maxPriceMinor: ctx.body.maxPriceMinor === undefined ? undefined : Number(ctx.body.maxPriceMinor),
+      discountThresholdPct: ctx.body.discountThresholdPct === undefined ? undefined : Number(ctx.body.discountThresholdPct),
+      cityFilter: optionalString(ctx.body.cityFilter),
+      freeShippingOnly: ctx.body.freeShippingOnly === true,
+      personalSellerOnly: ctx.body.personalSellerOnly === undefined ? undefined : Boolean(ctx.body.personalSellerOnly),
+      pollIntervalSeconds: ctx.body.pollIntervalSeconds === undefined ? undefined : Number(ctx.body.pollIntervalSeconds),
+      nightSlowdownEnabled: ctx.body.nightSlowdownEnabled === undefined ? undefined : Boolean(ctx.body.nightSlowdownEnabled),
+      aiFilterEnabled: ctx.body.aiFilterEnabled === undefined ? undefined : Boolean(ctx.body.aiFilterEnabled),
+      aiMinScore: ctx.body.aiMinScore === undefined ? undefined : Number(ctx.body.aiMinScore),
+      aiCustomCriteria: optionalString(ctx.body.aiCustomCriteria),
+      actionMode: optionalString(ctx.body.actionMode) as 'notify_only' | 'notify_and_inquire' | undefined,
+      inquireTemplate: optionalString(ctx.body.inquireTemplate),
+      inquireMaxPerDay: ctx.body.inquireMaxPerDay === undefined ? undefined : Number(ctx.body.inquireMaxPerDay),
+      requestId: ctx.requestId,
+      traceId: ctx.traceId,
+    });
+    return { statusCode: 201, body: success(ctx, { rule }).body };
+  }
+  const marketRuleRunMatch = ctx.path.match(/^\/api\/v1\/market\/rules\/([^/]+)\/run-now$/);
+  if (marketRuleRunMatch && ctx.method === 'POST') {
+    const summary = await market.runRuleNow(authContext.admin.id, decodeURIComponent(marketRuleRunMatch[1]), { skipGap: true });
+    return { statusCode: 200, body: success(ctx, { summary }).body };
+  }
+  const marketRuleBenchmarkMatch = ctx.path.match(/^\/api\/v1\/market\/rules\/([^/]+)\/benchmark$/);
+  if (marketRuleBenchmarkMatch && ctx.method === 'GET') {
+    const result = await market.getRuleBenchmarks(authContext.admin.id, decodeURIComponent(marketRuleBenchmarkMatch[1]));
+    return { statusCode: 200, body: success(ctx, result).body };
+  }
+  const marketRuleMatch = ctx.path.match(/^\/api\/v1\/market\/rules\/([^/]+)$/);
+  if (marketRuleMatch && ctx.method === 'PATCH') {
+    const monitorAccountId = ctx.body.monitorAccountId === null ? null : optionalString(ctx.body.monitorAccountId);
+    if (typeof monitorAccountId === 'string') assertApiKeyAccountAllowed(authContext, monitorAccountId);
+    const rule = await market.updateRule({
+      adminId: authContext.admin.id,
+      ruleId: decodeURIComponent(marketRuleMatch[1]),
+      monitorAccountId,
+      name: ctx.body.name === undefined ? undefined : String(ctx.body.name),
+      enabled: ctx.body.enabled === undefined ? undefined : Boolean(ctx.body.enabled),
+      queryKeyword: ctx.body.queryKeyword === null ? null : optionalString(ctx.body.queryKeyword),
+      excludeKeywords: Array.isArray(ctx.body.excludeKeywords) ? ctx.body.excludeKeywords.map(String) : undefined,
+      targetItemId: ctx.body.targetItemId === null ? null : optionalString(ctx.body.targetItemId),
+      minPriceMinor: ctx.body.minPriceMinor === null ? null : ctx.body.minPriceMinor === undefined ? undefined : Number(ctx.body.minPriceMinor),
+      maxPriceMinor: ctx.body.maxPriceMinor === null ? null : ctx.body.maxPriceMinor === undefined ? undefined : Number(ctx.body.maxPriceMinor),
+      discountThresholdPct: ctx.body.discountThresholdPct === null ? null : ctx.body.discountThresholdPct === undefined ? undefined : Number(ctx.body.discountThresholdPct),
+      cityFilter: ctx.body.cityFilter === null ? null : optionalString(ctx.body.cityFilter),
+      freeShippingOnly: ctx.body.freeShippingOnly === undefined ? undefined : Boolean(ctx.body.freeShippingOnly),
+      personalSellerOnly: ctx.body.personalSellerOnly === undefined ? undefined : Boolean(ctx.body.personalSellerOnly),
+      pollIntervalSeconds: ctx.body.pollIntervalSeconds === undefined ? undefined : Number(ctx.body.pollIntervalSeconds),
+      nightSlowdownEnabled: ctx.body.nightSlowdownEnabled === undefined ? undefined : Boolean(ctx.body.nightSlowdownEnabled),
+      aiFilterEnabled: ctx.body.aiFilterEnabled === undefined ? undefined : Boolean(ctx.body.aiFilterEnabled),
+      aiMinScore: ctx.body.aiMinScore === undefined ? undefined : Number(ctx.body.aiMinScore),
+      aiCustomCriteria: ctx.body.aiCustomCriteria === null ? null : optionalString(ctx.body.aiCustomCriteria),
+      actionMode: optionalString(ctx.body.actionMode) as 'notify_only' | 'notify_and_inquire' | undefined,
+      inquireTemplate: ctx.body.inquireTemplate === null ? null : optionalString(ctx.body.inquireTemplate),
+      inquireMaxPerDay: ctx.body.inquireMaxPerDay === undefined ? undefined : Number(ctx.body.inquireMaxPerDay),
+      requestId: ctx.requestId,
+      traceId: ctx.traceId,
+    });
+    return { statusCode: 200, body: success(ctx, { rule }).body };
+  }
+  if (marketRuleMatch && ctx.method === 'DELETE') {
+    await market.deleteRule({ adminId: authContext.admin.id, ruleId: decodeURIComponent(marketRuleMatch[1]), requestId: ctx.requestId, traceId: ctx.traceId });
+    return { statusCode: 200, body: success(ctx, { deleted: true }).body };
+  }
+  if (ctx.path === '/api/v1/market/search' && ctx.method === 'POST') {
+    const accountId = String(ctx.body.accountId ?? '');
+    assertApiKeyAccountAllowed(authContext, accountId);
+    const result = await market.searchPreview({
+      adminId: authContext.admin.id,
+      accountId,
+      keyword: String(ctx.body.keyword ?? ''),
+      minPriceMinor: ctx.body.minPriceMinor === undefined ? undefined : Number(ctx.body.minPriceMinor),
+      maxPriceMinor: ctx.body.maxPriceMinor === undefined ? undefined : Number(ctx.body.maxPriceMinor),
+      excludeKeywords: Array.isArray(ctx.body.excludeKeywords) ? ctx.body.excludeKeywords.map(String) : undefined,
+      limit: ctx.body.limit === undefined ? undefined : Number(ctx.body.limit),
+    });
+    return { statusCode: 200, body: success(ctx, result).body };
+  }
+  if (ctx.path === '/api/v1/market/items' && ctx.method === 'GET') {
+    const limit = ctx.query.limit === undefined ? undefined : Number(ctx.query.limit);
+    const items = await market.listItems(authContext.admin.id, {
+      keyword: optionalString(ctx.query.keyword),
+      status: optionalString(ctx.query.status) as MarketItemStatus | undefined,
+      limit: Number.isFinite(limit) ? limit : undefined,
+    });
+    return { statusCode: 200, body: success(ctx, { items }).body };
+  }
+  const marketItemHistoryMatch = ctx.path.match(/^\/api\/v1\/market\/items\/([^/]+)\/price-history$/);
+  if (marketItemHistoryMatch && ctx.method === 'GET') {
+    const limit = ctx.query.limit === undefined ? undefined : Number(ctx.query.limit);
+    const result = await market.getItemPriceHistory(authContext.admin.id, decodeURIComponent(marketItemHistoryMatch[1]), Number.isFinite(limit) ? limit : 100);
+    return { statusCode: 200, body: success(ctx, result).body };
+  }
+  const marketItemEvalMatch = ctx.path.match(/^\/api\/v1\/market\/items\/([^/]+)\/evaluate$/);
+  if (marketItemEvalMatch && ctx.method === 'POST') {
+    const accountId = String(ctx.body.accountId ?? '');
+    assertApiKeyAccountAllowed(authContext, accountId);
+    const result = await market.evaluateExternalItem({
+      adminId: authContext.admin.id,
+      externalItemId: decodeURIComponent(marketItemEvalMatch[1]),
+      accountId,
+      customCriteria: optionalString(ctx.body.customCriteria),
+    });
+    return { statusCode: 200, body: success(ctx, result).body };
+  }
+  if (ctx.path === '/api/v1/market/deals' && ctx.method === 'GET') {
+    const limit = ctx.query.limit === undefined ? undefined : Number(ctx.query.limit);
+    const items = await market.listDeals(authContext.admin.id, {
+      ruleId: optionalString(ctx.query.ruleId),
+      aiStatus: optionalString(ctx.query.aiStatus) as MarketAiEvalStatus | undefined,
+      since: optionalString(ctx.query.since),
+      limit: Number.isFinite(limit) ? limit : undefined,
+    });
+    return { statusCode: 200, body: success(ctx, { items }).body };
+  }
+  const marketDealEvalMatch = ctx.path.match(/^\/api\/v1\/market\/deals\/([^/]+)\/evaluate$/);
+  if (marketDealEvalMatch && ctx.method === 'POST') {
+    const deal = await market.evaluateDeal(authContext.admin.id, decodeURIComponent(marketDealEvalMatch[1]), optionalString(ctx.body.customCriteria));
+    return { statusCode: 200, body: success(ctx, { deal }).body };
+  }
+  const marketDealConvertMatch = ctx.path.match(/^\/api\/v1\/market\/deals\/([^/]+)\/convert-to-product-draft$/);
+  if (marketDealConvertMatch && ctx.method === 'POST') {
+    const targetAccountId = String(ctx.body.targetAccountId ?? ctx.body.accountId ?? '');
+    assertApiKeyAccountAllowed(authContext, targetAccountId);
+    const result = await market.convertDealToProductDraft({
+      adminId: authContext.admin.id,
+      dealId: decodeURIComponent(marketDealConvertMatch[1]),
+      targetAccountId,
+      requestId: ctx.requestId,
+      traceId: ctx.traceId,
+    });
+    return { statusCode: 201, body: success(ctx, result).body };
   }
   if (ctx.path === '/api/v1/verification-sessions' || ctx.path.startsWith('/api/v1/verification-sessions/')) {
     if (!runtime.verification || !runtime.verificationRealtime) throw new ServiceError(503, 'VERIFICATION_DISABLED', '远程验证未启用');

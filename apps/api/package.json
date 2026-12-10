@@ -92,7 +92,9 @@
     "test:password-risk:verification:e2e": "node --import tsx scripts/password-risk-verification-e2e.mjs",
     "test:open-api-notifications": "node --import tsx --test scripts/api-keys-and-notifications.test.ts",
     "test:open-api-notifications:postgres": "node --import tsx --test scripts/api-keys-and-notifications-postgres.test.ts",
-    "test:mcp": "node --import tsx --test scripts/mcp-server.test.ts"
+    "test:mcp": "node --import tsx --test scripts/mcp-server.test.ts",
+    "test:market": "node --import tsx --test scripts/market-intelligence.test.ts",
+    "test:market:postgres": "node --import tsx --test scripts/market-intelligence-postgres.test.ts"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.2",

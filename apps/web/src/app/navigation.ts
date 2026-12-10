@@ -6,6 +6,7 @@ export type PageKey =
   | 'products'
   | 'coupons'
   | 'orders'
+  | 'market'
   | 'agent-dynamics'
   | 'settings';
 
@@ -25,6 +26,7 @@ export const navItems: NavItem[] = [
   { key: 'products', label: '商品管理', sub: '商品与发布', icon: 'box' },
   { key: 'coupons', label: '卡券管理', sub: '交付配置与生成', icon: 'ticket' },
   { key: 'orders', label: '订单管理', sub: '交易与发货', icon: 'cart' },
+  { key: 'market', label: '选品与盯盘', sub: '历史价与捡漏', icon: 'radar' },
   { key: 'agent-dynamics', label: 'Agent 动态', sub: '运行监控', icon: 'activity' },
   { key: 'settings', label: '设置', sub: '策略与凭证', icon: 'gear' },
 ];

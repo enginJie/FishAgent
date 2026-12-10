@@ -13,6 +13,7 @@ export interface XianyuReadRequest {
 // HTTP POST and names ending in get are not evidence that a call is read-only.
 const READ_VERSIONS: Readonly<Record<string, string>> = {
   'mtop.taobao.idle.pc.detail': '1.0',
+  'mtop.taobao.idlemtopsearch.pc.search': '1.0',
   'mtop.idle.web.xyh.item.list': '1.0',
   'mtop.taobao.idle.trade.merchant.sold.get': '1.0',
   'mtop.idle.web.trade.order.detail': '1.0',

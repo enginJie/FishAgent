@@ -35,9 +35,11 @@ export function resolveRouteAuthPolicy(method: string, path: string): RouteAuthP
   if (path === '/api/v1/notifications/inbox/poll' && upperMethod === 'POST') return { mode: 'scope', scope: 'notifications:read' };
   if (path === '/api/v1/notifications/inbox/ack' && upperMethod === 'POST') return { mode: 'scope', scope: 'notifications:write' };
 
-  // Accounts (read-only via API key)
+  // Accounts (read-only via API key + market scan policy)
   if (path === '/api/v1/accounts' && upperMethod === 'GET') return { mode: 'scope', scope: 'accounts:read' };
   if (path === '/api/v1/accounts/risk-notifications' && upperMethod === 'GET') return { mode: 'scope', scope: 'accounts:read' };
+  if (/^\/api\/v1\/accounts\/[^/]+\/market-policy$/.test(path) && upperMethod === 'GET') return { mode: 'scope', scope: 'market:read' };
+  if (/^\/api\/v1\/accounts\/[^/]+\/market-policy$/.test(path) && upperMethod === 'PATCH') return { mode: 'scope', scope: 'market:write' };
   if (/^\/api\/v1\/accounts\/[^/]+(?:\/connection)?$/.test(path) && upperMethod === 'GET') return { mode: 'scope', scope: 'accounts:read' };
 
   // Analytics & observability

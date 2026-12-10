@@ -69,6 +69,17 @@ mcp_servers:
 | 商品 / 订单 / 卡券 | `shop_list_products` / `shop_list_orders` / `shop_list_coupons` | 对应 `*:read` | 受 API Key 账号交集限制 |
 | 会话与消息 | `shop_list_conversations` / `shop_get_conversation_messages` | `messages:read` | 受 API Key 账号交集限制 |
 | | `shop_send_message` | `messages:write` | **必须显式传 `confirmed: true`**，否则拒绝执行 |
+| 选品与行情监控 | `market_search_items` / `market_list_rules` / `market_get_item_history` / `market_get_benchmark` / `market_list_deals` / `market_evaluate_item` | `market:read` | 低频即席搜索、历史价、行情中位价与 AI 验货评估 |
+| | `market_upsert_rule` / `market_run_rule_now` | `market:write` | 强制 ≥180s 低频节律与账号授权门禁 |
+| | `market_delete_rule` | `market:write` | **必须显式传 `confirmed: true`**，否则拒绝执行 |
 | Workspace | `workspace_start_run` / `workspace_resolve_confirmation` | `workspace:run` | `confirm` 决策必须 `confirmed: true` |
 
-> **安全提示**：API Key 无法访问凭据、模型密钥、邀请码或 API Key 自身管理接口（均返回 `403 SESSION_AUTH_REQUIRED`）；当用户的邀请码被禁用或到期时，对应 API Key 同步实时失效。
+### 个人微信对话示例（Hermes）
+
+- *“查一下 Mac mini M4 规则最近 7 天闲鱼中位价和 P10 抄底价”* → 调用 `market_list_rules` + `market_get_benchmark`
+- *“新增一条闲鱼监控：搜 Mac mini M4，排除定金和空盒，高于 2000 低于 3200，开启个人卖家与 AI 避坑筛选”* → 调用 `market_upsert_rule`
+- *“帮我评估这个闲鱼链接是不是真低价：https://www.goofish.com/item?id=8123456789”* → 调用 `market_evaluate_item`
+- *“看看刚推送的低价商品历史价格轨迹”* → 调用 `market_list_deals` + `market_get_item_history`
+
+> **低频搜品安全提示**：使用选品监控前需在 **市场选品监控** 页面为指定闲鱼账号显式开启「允许低频市场搜品」。系统默认每轮间隔 420 秒（±25% 抖动）、23:30–08:00 自动降频 3.5 倍、每轮仅扫描第 1 页且最多拉取 5 条详情；遇到滑块/验证码/限流信号会立即进入阶梯冷却并向微工作台推送高优告警。
+> **权限安全提示**：API Key 无法访问凭据、模型密钥、邀请码或 API Key 自身管理接口（均返回 `403 SESSION_AUTH_REQUIRED`）；当用户的邀请码被禁用或到期时，对应 API Key 同步实时失效。

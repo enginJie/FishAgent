@@ -138,6 +138,35 @@ export function buildOpenApiSpec(serverUrl = '/'): Record<string, unknown> {
       '/api/v1/workspace/runs': {
         post: { summary: '发起 Workspace Agent 任务', 'x-required-scope': 'workspace:run', responses: { '201': { description: 'Run started' } } },
       },
+      '/api/v1/accounts/{accountId}/market-policy': {
+        get: { summary: '查看账号低频巡检许可与风控冷却状态', 'x-required-scope': 'market:read', responses: { '200': { description: 'Market policy' } } },
+        patch: { summary: '开关账号低频巡检许可或清除冷却', 'x-required-scope': 'market:write', responses: { '200': { description: 'Policy updated' } } },
+      },
+      '/api/v1/market/rules': {
+        get: { summary: '列出关键词搜索与单品盯盘监控规则', 'x-required-scope': 'market:read', responses: { '200': { description: 'Watch rules' } } },
+        post: { summary: '创建监控规则（默认 7 分钟低频 + 夜间降频）', 'x-required-scope': 'market:write', responses: { '201': { description: 'Rule created' } } },
+      },
+      '/api/v1/market/rules/{ruleId}/run-now': {
+        post: { summary: '手动立即执行一次规则巡检', 'x-required-scope': 'market:write', responses: { '200': { description: 'Run summary' } } },
+      },
+      '/api/v1/market/rules/{ruleId}/benchmark': {
+        get: { summary: '查询 7d/30d 市场行情中位价、P25 与 P10 分位线', 'x-required-scope': 'market:read', responses: { '200': { description: 'Benchmarks' } } },
+      },
+      '/api/v1/market/search': {
+        post: { summary: '即时低频搜索闲鱼在售商品预览', 'x-required-scope': 'market:read', responses: { '200': { description: 'Search items' } } },
+      },
+      '/api/v1/market/items': {
+        get: { summary: '列出已沉淀的市场商品与历史最低/最高价', 'x-required-scope': 'market:read', responses: { '200': { description: 'Market items' } } },
+      },
+      '/api/v1/market/items/{itemId}/price-history': {
+        get: { summary: '查询指定商品的历史价格变动轨迹', 'x-required-scope': 'market:read', responses: { '200': { description: 'Price snapshots' } } },
+      },
+      '/api/v1/market/deals': {
+        get: { summary: '查询低价捡漏与盯盘降价事件流', 'x-required-scope': 'market:read', responses: { '200': { description: 'Deal events' } } },
+      },
+      '/api/v1/market/deals/{dealId}/convert-to-product-draft': {
+        post: { summary: '将捡漏商品一键转为卖家端商品草稿', 'x-required-scope': 'market:write', responses: { '201': { description: 'Product draft created' } } },
+      },
     },
   };
 }

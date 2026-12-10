@@ -32,6 +32,15 @@ export interface FishAgentMcpBackend {
   sendConversationMessage(input: { conversationId: string; text: string; idempotencyKey?: string }): Promise<unknown>;
   startWorkspaceRun(input: { accountId: string; sessionId?: string; instruction: string; title?: string }): Promise<unknown>;
   resolveWorkspaceConfirmation(input: { runId: string; decision: 'confirm' | 'cancel'; expectedVersion: number }): Promise<unknown>;
+  marketSearchItems(input: { accountId: string; keyword: string; minPriceYuan?: number; maxPriceYuan?: number; excludeKeywords?: string[]; limit?: number }): Promise<unknown>;
+  marketListRules(input: { enabled?: boolean }): Promise<unknown>;
+  marketUpsertRule(input: { ruleId?: string; monitorAccountId?: string; name?: string; ruleType?: 'keyword_search' | 'item_watch'; queryKeyword?: string; targetItemId?: string; excludeKeywords?: string[]; minPriceYuan?: number; maxPriceYuan?: number; discountThresholdPct?: number; cityFilter?: string; freeShippingOnly?: boolean; personalSellerOnly?: boolean; pollIntervalSeconds?: number; aiFilterEnabled?: boolean; aiMinScore?: number; aiCustomCriteria?: string; enabled?: boolean }): Promise<unknown>;
+  marketDeleteRule(input: { ruleId: string }): Promise<unknown>;
+  marketRunRuleNow(input: { ruleId: string }): Promise<unknown>;
+  marketGetItemHistory(input: { itemIdOrExternalId: string; limit?: number }): Promise<unknown>;
+  marketGetBenchmark(input: { ruleId: string }): Promise<unknown>;
+  marketListDeals(input: { ruleId?: string; aiStatus?: string; limit?: number; since?: string }): Promise<unknown>;
+  marketEvaluateItem(input: { externalItemId: string; accountId: string; customCriteria?: string }): Promise<unknown>;
   authorize(meta: McpToolCallMeta): Promise<void>;
   audit?(meta: McpToolCallMeta, args: Record<string, unknown>, ok: boolean, errorCode?: string): Promise<void>;
 }
@@ -326,6 +335,149 @@ export function registerFishAgentMcpTools(server: McpServer, backend: FishAgentM
       return backend.resolveWorkspaceConfirmation({ runId: args.runId, decision: args.decision, expectedVersion: args.expectedVersion });
     }),
   );
+
+  // ---- Market Search, Price History & Deal Radar ----
+  server.registerTool(
+    'market_search_items',
+    {
+      title: '低频搜索闲鱼在售商品',
+      description: '使用已授权巡检的账号按关键词和价格区间实时搜索闲鱼在售商品（单页低频安全模式）。',
+      inputSchema: {
+        accountId: z.string().uuid().describe('已开启低频选品巡检权限的账号 ID'),
+        keyword: z.string().min(1).max(120).describe('搜索关键词，如 Mac mini M4'),
+        minPriceYuan: z.number().min(0).optional().describe('最低价（元，用于过滤 ¥1 引流占位）'),
+        maxPriceYuan: z.number().min(0).optional().describe('最高价（元）'),
+        excludeKeywords: z.array(z.string()).max(30).optional().describe('排除词列表，如 ["定金","配件","坏"]'),
+        limit: z.number().int().min(1).max(30).optional(),
+      },
+    },
+    async (args) => runTool(backend, { toolName: 'market_search_items', requiredScope: 'market:read' }, args, () => backend.marketSearchItems(args)),
+  );
+
+  server.registerTool(
+    'market_list_rules',
+    {
+      title: '列出选品与单品盯盘规则',
+      description: '查看当前配置的闲鱼关键词监控与单品降价盯盘规则、巡检间隔、下次运行时间及健康状态。',
+      inputSchema: {
+        enabled: z.boolean().optional(),
+      },
+    },
+    async (args) => runTool(backend, { toolName: 'market_list_rules', requiredScope: 'market:read' }, args, () => backend.marketListRules(args)),
+  );
+
+  server.registerTool(
+    'market_upsert_rule',
+    {
+      title: '创建或修改低价监控 / 盯盘规则',
+      description: '新建（不传 ruleId）或修改（传入 ruleId）关键词低价搜品或单品降价盯盘规则。默认 420 秒低频巡检并启用夜间自动降频。',
+      inputSchema: {
+        ruleId: z.string().uuid().optional().describe('传入则更新已有规则，不传则新建'),
+        monitorAccountId: z.string().uuid().optional().describe('新建时必填：已开启巡检许可的闲鱼账号 ID'),
+        name: z.string().min(1).max(100).optional().describe('规则名称'),
+        ruleType: z.enum(['keyword_search', 'item_watch']).optional().describe('keyword_search 关键词搜品 / item_watch 单品盯盘'),
+        queryKeyword: z.string().max(120).optional().describe('关键词搜索词'),
+        targetItemId: z.string().max(200).optional().describe('单品盯盘目标闲鱼商品 ID 或完整链接'),
+        excludeKeywords: z.array(z.string()).max(30).optional(),
+        minPriceYuan: z.number().min(0).optional().describe('最低价（元）'),
+        maxPriceYuan: z.number().min(0).optional().describe('目标最高价（元）'),
+        discountThresholdPct: z.number().gt(0).lt(95).optional().describe('低于近7天中位价百分比阈值，如 20 表示 8 折以下'),
+        cityFilter: z.string().max(40).optional(),
+        freeShippingOnly: z.boolean().optional(),
+        personalSellerOnly: z.boolean().optional(),
+        pollIntervalSeconds: z.number().int().min(180).max(86400).optional().describe('巡检间隔（秒，硬下限 180 秒，推荐 420 秒）'),
+        aiFilterEnabled: z.boolean().optional(),
+        aiMinScore: z.number().int().min(0).max(100).optional(),
+        aiCustomCriteria: z.string().max(500).optional().describe('自定义 AI 验货偏好，如“必须国行无拆修带原盒”'),
+        enabled: z.boolean().optional(),
+      },
+    },
+    async (args) => runTool(backend, { toolName: 'market_upsert_rule', requiredScope: 'market:write' }, args, () => backend.marketUpsertRule(args)),
+  );
+
+  server.registerTool(
+    'market_delete_rule',
+    {
+      title: '删除监控规则（保留已沉淀历史价）',
+      description: '删除监控规则但完整保留已记录的商品历史价格快照；需显式 confirmed=true。',
+      inputSchema: {
+        ruleId: z.string().uuid(),
+        confirmed: z.boolean(),
+      },
+    },
+    async (args) => runTool(backend, { toolName: 'market_delete_rule', requiredScope: 'market:write' }, args, async () => {
+      if (args.confirmed !== true) {
+        throw new ServiceError(409, 'CONFIRMATION_REQUIRED', '删除监控规则前请向用户确认并传入 confirmed=true。');
+      }
+      return backend.marketDeleteRule({ ruleId: args.ruleId });
+    }),
+  );
+
+  server.registerTool(
+    'market_run_rule_now',
+    {
+      title: '立即触发一次低频规则巡检',
+      description: '手动立即运行一次指定监控规则（仍受单账号串行与风控冷却保护）。',
+      inputSchema: {
+        ruleId: z.string().uuid(),
+      },
+    },
+    async (args) => runTool(backend, { toolName: 'market_run_rule_now', requiredScope: 'market:write' }, args, () => backend.marketRunRuleNow(args)),
+  );
+
+  server.registerTool(
+    'market_get_item_history',
+    {
+      title: '查询商品历史价格轨迹',
+      description: '按闲鱼商品 ID、链接或内部 UUID 查询该商品的历次价格变动快照、历史最低/最高价与卖家画像。',
+      inputSchema: {
+        itemIdOrExternalId: z.string().min(4).max(200).describe('闲鱼商品 ID、完整商品 URL 或 marketItemId'),
+        limit: z.number().int().min(1).max(200).optional(),
+      },
+    },
+    async (args) => runTool(backend, { toolName: 'market_get_item_history', requiredScope: 'market:read' }, args, () => backend.marketGetItemHistory(args)),
+  );
+
+  server.registerTool(
+    'market_get_benchmark',
+    {
+      title: '查询品类 7d/30d 市场行情中位价',
+      description: '返回指定监控规则近 7 天与 30 天的在售中位价、P25、P10 低价分位线以及近似成交中位价。',
+      inputSchema: {
+        ruleId: z.string().uuid(),
+      },
+    },
+    async (args) => runTool(backend, { toolName: 'market_get_benchmark', requiredScope: 'market:read' }, args, () => backend.marketGetBenchmark(args)),
+  );
+
+  server.registerTool(
+    'market_list_deals',
+    {
+      title: '查看最新低价捡漏与降价事件',
+      description: '查询最新命中的高性价比商品、折价率、AI 验货评分、风险标记与闲鱼直达链接。',
+      inputSchema: {
+        ruleId: z.string().uuid().optional(),
+        aiStatus: z.enum(['skipped', 'passed', 'rejected', 'error']).optional(),
+        since: z.string().optional(),
+        limit: z.number().int().min(1).max(100).optional(),
+      },
+    },
+    async (args) => runTool(backend, { toolName: 'market_list_deals', requiredScope: 'market:read' }, args, () => backend.marketListDeals(args)),
+  );
+
+  server.registerTool(
+    'market_evaluate_item',
+    {
+      title: '调用 AI 实时验货评估指定闲鱼链接',
+      description: '抓取指定闲鱼商品 ID/链接的完整图文详情并调用多模态 AI 判断是否为真低价、有无拆修/定金/空盒陷阱。',
+      inputSchema: {
+        externalItemId: z.string().min(4).max(200).describe('闲鱼商品 ID 或完整链接'),
+        accountId: z.string().uuid().describe('已开启巡检许可的闲鱼账号 ID'),
+        customCriteria: z.string().max(500).optional(),
+      },
+    },
+    async (args) => runTool(backend, { toolName: 'market_evaluate_item', requiredScope: 'market:read' }, args, () => backend.marketEvaluateItem(args)),
+  );
 }
 
 /**
@@ -543,6 +695,118 @@ export function createDirectMcpBackend(runtime: AppRuntime, authContext: AuthCon
       }
       return runtime.workspace.confirmRun({ adminId, runId: input.runId, expectedVersion: input.expectedVersion, requestId, traceId });
     },
+
+    async marketSearchItems(input) {
+      assertApiKeyAccountAllowed(authContext, input.accountId);
+      return runtime.market.searchPreview({
+        adminId,
+        accountId: input.accountId,
+        keyword: input.keyword,
+        minPriceMinor: input.minPriceYuan !== undefined ? Math.round(input.minPriceYuan * 100) : undefined,
+        maxPriceMinor: input.maxPriceYuan !== undefined ? Math.round(input.maxPriceYuan * 100) : undefined,
+        excludeKeywords: input.excludeKeywords,
+        limit: input.limit,
+      });
+    },
+
+    async marketListRules(input) {
+      return { items: await runtime.market.listRules(adminId, input) };
+    },
+
+    async marketUpsertRule(input) {
+      if (input.monitorAccountId) assertApiKeyAccountAllowed(authContext, input.monitorAccountId);
+      const minPriceMinor = input.minPriceYuan !== undefined ? Math.round(input.minPriceYuan * 100) : undefined;
+      const maxPriceMinor = input.maxPriceYuan !== undefined ? Math.round(input.maxPriceYuan * 100) : undefined;
+      if (input.ruleId) {
+        const rule = await runtime.market.updateRule({
+          adminId,
+          ruleId: input.ruleId,
+          monitorAccountId: input.monitorAccountId,
+          name: input.name,
+          enabled: input.enabled,
+          queryKeyword: input.queryKeyword,
+          excludeKeywords: input.excludeKeywords,
+          targetItemId: input.targetItemId,
+          minPriceMinor,
+          maxPriceMinor,
+          discountThresholdPct: input.discountThresholdPct,
+          cityFilter: input.cityFilter,
+          freeShippingOnly: input.freeShippingOnly,
+          personalSellerOnly: input.personalSellerOnly,
+          pollIntervalSeconds: input.pollIntervalSeconds,
+          aiFilterEnabled: input.aiFilterEnabled,
+          aiMinScore: input.aiMinScore,
+          aiCustomCriteria: input.aiCustomCriteria,
+          requestId,
+          traceId,
+        });
+        return { rule };
+      }
+      if (!input.monitorAccountId || !input.name) {
+        throw new ServiceError(422, 'VALIDATION_FAILED', '新建规则必须提供 monitorAccountId 与 name');
+      }
+      const rule = await runtime.market.createRule({
+        adminId,
+        monitorAccountId: input.monitorAccountId,
+        name: input.name,
+        ruleType: input.ruleType ?? (input.targetItemId ? 'item_watch' : 'keyword_search'),
+        enabled: input.enabled,
+        queryKeyword: input.queryKeyword,
+        excludeKeywords: input.excludeKeywords,
+        targetItemId: input.targetItemId,
+        minPriceMinor,
+        maxPriceMinor,
+        discountThresholdPct: input.discountThresholdPct,
+        cityFilter: input.cityFilter,
+        freeShippingOnly: input.freeShippingOnly,
+        personalSellerOnly: input.personalSellerOnly,
+        pollIntervalSeconds: input.pollIntervalSeconds,
+        aiFilterEnabled: input.aiFilterEnabled,
+        aiMinScore: input.aiMinScore,
+        aiCustomCriteria: input.aiCustomCriteria,
+        requestId,
+        traceId,
+      });
+      return { rule };
+    },
+
+    async marketDeleteRule(input) {
+      await runtime.market.deleteRule({ adminId, ruleId: input.ruleId, requestId, traceId });
+      return { deleted: true };
+    },
+
+    async marketRunRuleNow(input) {
+      return { summary: await runtime.market.runRuleNow(adminId, input.ruleId, { skipGap: true }) };
+    },
+
+    async marketGetItemHistory(input) {
+      return runtime.market.getItemPriceHistory(adminId, input.itemIdOrExternalId, input.limit);
+    },
+
+    async marketGetBenchmark(input) {
+      return runtime.market.getRuleBenchmarks(adminId, input.ruleId);
+    },
+
+    async marketListDeals(input) {
+      return {
+        items: await runtime.market.listDeals(adminId, {
+          ruleId: input.ruleId,
+          aiStatus: input.aiStatus as import('./market-domain.js').MarketAiEvalStatus | undefined,
+          limit: input.limit,
+          since: input.since,
+        }),
+      };
+    },
+
+    async marketEvaluateItem(input) {
+      assertApiKeyAccountAllowed(authContext, input.accountId);
+      return runtime.market.evaluateExternalItem({
+        adminId,
+        externalItemId: input.externalItemId,
+        accountId: input.accountId,
+        customCriteria: input.customCriteria,
+      });
+    },
   };
 }
 
@@ -558,7 +822,7 @@ export function createHttpProxyMcpBackend(options: {
   const baseUrl = options.apiBaseUrl.replace(/\/$/, '');
   const fetchImpl = options.fetchImpl ?? fetch;
 
-  async function apiCall(method: 'GET' | 'POST', path: string, body?: Record<string, unknown>, idempotencyKey?: string): Promise<unknown> {
+  async function apiCall(method: 'GET' | 'POST' | 'PATCH' | 'DELETE', path: string, body?: Record<string, unknown>, idempotencyKey?: string): Promise<unknown> {
     const headers: Record<string, string> = {
       authorization: `Bearer ${options.apiKey}`,
       accept: 'application/json',
@@ -638,5 +902,47 @@ export function createHttpProxyMcpBackend(options: {
       { expectedVersion: input.expectedVersion },
       `mcp-${input.decision}-${createId()}`,
     ),
+    marketSearchItems: (input) => apiCall('POST', '/api/v1/market/search', {
+      accountId: input.accountId,
+      keyword: input.keyword,
+      minPriceMinor: input.minPriceYuan !== undefined ? Math.round(input.minPriceYuan * 100) : undefined,
+      maxPriceMinor: input.maxPriceYuan !== undefined ? Math.round(input.maxPriceYuan * 100) : undefined,
+      excludeKeywords: input.excludeKeywords,
+      limit: input.limit,
+    }),
+    marketListRules: (input) => apiCall('GET', `/api/v1/market/rules${qs({ enabled: input.enabled === undefined ? undefined : String(input.enabled) })}`),
+    marketUpsertRule: (input) => {
+      const payload = {
+        monitorAccountId: input.monitorAccountId,
+        name: input.name,
+        ruleType: input.ruleType,
+        queryKeyword: input.queryKeyword,
+        targetItemId: input.targetItemId,
+        excludeKeywords: input.excludeKeywords,
+        minPriceMinor: input.minPriceYuan !== undefined ? Math.round(input.minPriceYuan * 100) : undefined,
+        maxPriceMinor: input.maxPriceYuan !== undefined ? Math.round(input.maxPriceYuan * 100) : undefined,
+        discountThresholdPct: input.discountThresholdPct,
+        cityFilter: input.cityFilter,
+        freeShippingOnly: input.freeShippingOnly,
+        personalSellerOnly: input.personalSellerOnly,
+        pollIntervalSeconds: input.pollIntervalSeconds,
+        aiFilterEnabled: input.aiFilterEnabled,
+        aiMinScore: input.aiMinScore,
+        aiCustomCriteria: input.aiCustomCriteria,
+        enabled: input.enabled,
+      };
+      return input.ruleId
+        ? apiCall('PATCH', `/api/v1/market/rules/${encodeURIComponent(input.ruleId)}`, payload)
+        : apiCall('POST', '/api/v1/market/rules', payload);
+    },
+    marketDeleteRule: (input) => apiCall('DELETE', `/api/v1/market/rules/${encodeURIComponent(input.ruleId)}`),
+    marketRunRuleNow: (input) => apiCall('POST', `/api/v1/market/rules/${encodeURIComponent(input.ruleId)}/run-now`, {}),
+    marketGetItemHistory: (input) => apiCall('GET', `/api/v1/market/items/${encodeURIComponent(input.itemIdOrExternalId)}/price-history${qs({ limit: input.limit })}`),
+    marketGetBenchmark: (input) => apiCall('GET', `/api/v1/market/rules/${encodeURIComponent(input.ruleId)}/benchmark`),
+    marketListDeals: (input) => apiCall('GET', `/api/v1/market/deals${qs(input)}`),
+    marketEvaluateItem: (input) => apiCall('POST', `/api/v1/market/items/${encodeURIComponent(input.externalItemId)}/evaluate`, {
+      accountId: input.accountId,
+      customCriteria: input.customCriteria,
+    }),
   };
 }

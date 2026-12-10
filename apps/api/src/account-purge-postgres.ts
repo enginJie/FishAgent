@@ -78,6 +78,8 @@ export async function purgeAccountRows(client: PoolClient, accountId: string): P
   if (columns.has('auth.api_keys')) await client.query(`update auth.api_keys set account_ids=array_remove(account_ids,$1::uuid),updated_at=now() where account_ids is not null and $1::uuid=any(account_ids)`, [accountId]);
   const notificationChannelsExists = await client.query(`select 1 from information_schema.tables where table_schema='notifications' and table_name='channels'`);
   if (notificationChannelsExists.rows[0]) await client.query(`update notifications.channels set account_ids=array_remove(account_ids,$1::uuid),updated_at=now() where account_ids is not null and $1::uuid=any(account_ids)`, [accountId]);
+  const marketWatchRulesExists = await client.query(`select 1 from information_schema.tables where table_schema='market' and table_name='watch_rules'`);
+  if (marketWatchRulesExists.rows[0]) await client.query(`update market.watch_rules set monitor_account_id=null,enabled=false,last_status='account_removed',updated_at=now() where monitor_account_id=$1::uuid`, [accountId]);
   for (const [key, where] of [...predicates].filter(([, where]) => where).sort((a, b) => depths.get(b[0])! - depths.get(a[0])!)) {
     await client.query(`delete from ${tableName(key)} t${[...columns.keys()].indexOf(key)} where ${where}`, [accountId]);
   }
