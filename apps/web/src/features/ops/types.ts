@@ -42,3 +42,90 @@ export interface ProductPricingPolicyVM {
   createdAt: string;
   updatedAt: string;
 }
+
+export type DigestCadenceVM = 'daily' | 'weekly';
+
+export interface DigestScheduleVM {
+  id: string;
+  adminId: string;
+  name: string;
+  enabled: boolean;
+  cadence: DigestCadenceVM;
+  sendHour: number;
+  sendMinute: number;
+  weekday?: number;
+  timezone: string;
+  accountIds?: string[];
+  staleDaysThreshold: number;
+  lowStockThreshold: number;
+  lastSentAt?: string;
+  nextRunAt?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface CouponStockStatusVM {
+  batchId: string;
+  accountId: string;
+  accountName: string;
+  label: string;
+  status: string;
+  availableCount: number;
+  totalCount: number;
+  consumedLast7d: number;
+  dailyBurnRate: number;
+  estimatedDaysLeft?: number;
+  lowStockThreshold: number;
+  lowDaysThreshold: number;
+  alertEnabled: boolean;
+  isLowStock: boolean;
+  alertReason?: string;
+  lastAlertedAt?: string;
+}
+
+export interface OpsBusinessSummaryVM {
+  windowStart: string;
+  windowEnd: string;
+  windowHours: number;
+  accountCount: number;
+  orders: {
+    totalCount: number;
+    paidCount: number;
+    refundCount: number;
+    paidRevenueMinor: number;
+    physicalCount: number;
+    physicalRevenueMinor: number;
+    virtualCount: number;
+    virtualRevenueMinor: number;
+  };
+  customerService: {
+    pendingHandoffConversations: number;
+    buyerRiskEntryCount: number;
+    buyerRiskTotalHits: number;
+  };
+  lowStockBatches: CouponStockStatusVM[];
+  stalePhysicalProducts: Array<{
+    productId: string;
+    accountId: string;
+    accountName: string;
+    title: string;
+    priceMinor?: number;
+    ageDays: number;
+  }>;
+  market: {
+    activeRules: number;
+    dealsInWindow: number;
+    topDeals: Array<{ dealId: string; title: string; priceMinor: number; discountPct?: number; aiScore?: number }>;
+  };
+}
+
+export interface DigestRunVM {
+  id: string;
+  scheduleId?: string;
+  windowStart: string;
+  windowEnd: string;
+  summary: OpsBusinessSummaryVM;
+  markdownBody: string;
+  deliveryCount: number;
+  createdAt: string;
+}

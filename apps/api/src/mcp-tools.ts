@@ -47,6 +47,9 @@ export interface FishAgentMcpBackend {
   opsDeleteBuyerRisk(input: { entryId: string }): Promise<unknown>;
   opsGetProductPricing(input: { productId: string }): Promise<unknown>;
   opsSetProductPricing(input: { productId: string; goodsKind?: 'physical' | 'virtual'; firstOfferFloorYuan?: number | null; hardFloorYuan?: number | null; freeShippingFloorYuan?: number | null; agingRelaxEnabled?: boolean; agingDaysThreshold?: number; agingExtraDiscountYuan?: number; linkedMarketRuleId?: string | null; negotiationNotes?: string | null }): Promise<unknown>;
+  opsGetBusinessSummary(input: { accountIds?: string[]; windowHours?: number; staleDaysThreshold?: number; lowStockThreshold?: number }): Promise<unknown>;
+  opsSendDigestNow(input: { scheduleId?: string; windowHours?: number }): Promise<unknown>;
+  opsCheckCouponStock(input: { accountId?: string }): Promise<unknown>;
   authorize(meta: McpToolCallMeta): Promise<void>;
   audit?(meta: McpToolCallMeta, args: Record<string, unknown>, ok: boolean, errorCode?: string): Promise<void>;
 }
@@ -607,6 +610,53 @@ export function registerFishAgentMcpTools(server: McpServer, backend: FishAgentM
       return backend.opsSetProductPricing(rest);
     }),
   );
+
+  // ---- Operations Center: Business Digest & Coupon Stock Alerts (VS-6) ----
+  server.registerTool(
+    'ops_get_business_summary',
+    {
+      title: '获取实时经营汇总与微信简报预览',
+      description: '聚合指定时间窗口内的成交额（实物 vs 虚拟分拆）、待人工会话、买家风控拦截、卡密低库存批次、实物滞销清单、盯盘命中与利润摘要。零外部闲鱼请求。',
+      inputSchema: {
+        accountIds: z.array(z.string().uuid()).optional(),
+        windowHours: z.number().int().min(1).max(720).optional().describe('统计窗口小时数，默认 24（周报可传 168）'),
+        staleDaysThreshold: z.number().int().min(1).max(365).optional(),
+        lowStockThreshold: z.number().int().min(0).max(10000).optional(),
+      },
+    },
+    async (args) => runTool(backend, { toolName: 'ops_get_business_summary', requiredScope: 'ops:read' }, args, () => backend.opsGetBusinessSummary(args)),
+  );
+
+  server.registerTool(
+    'ops_send_digest_now',
+    {
+      title: '立即推送一次经营日报到微信通知渠道（需确认）',
+      description: '生成最新经营简报并立即通过微工作台/Hermes 收件箱/Webhook 投递。必须传 confirmed=true。',
+      inputSchema: {
+        scheduleId: z.string().uuid().optional().describe('可选：指定已有日程 ID，不传则按即时简报发送'),
+        windowHours: z.number().int().min(1).max(720).optional(),
+        confirmed: z.boolean().describe('必须显式为 true，确认立即发送经营日报通知'),
+      },
+    },
+    async (args) => runTool(backend, { toolName: 'ops_send_digest_now', requiredScope: 'ops:write' }, args, async () => {
+      if (args.confirmed !== true) {
+        throw new ServiceError(409, 'CONFIRMATION_REQUIRED', '立即推送经营日报会向外部通知渠道发消息，必须先向用户确认并传入 confirmed=true');
+      }
+      return backend.opsSendDigestNow({ scheduleId: args.scheduleId, windowHours: args.windowHours });
+    }),
+  );
+
+  server.registerTool(
+    'ops_check_coupon_stock',
+    {
+      title: '查询虚拟卡密库存水位与可售天数',
+      description: '列出所有在用卡密批次的剩余数量、近 7 天消耗速度、预计可售天数及低库存预警状态。',
+      inputSchema: {
+        accountId: z.string().uuid().optional(),
+      },
+    },
+    async (args) => runTool(backend, { toolName: 'ops_check_coupon_stock', requiredScope: 'ops:read' }, args, () => backend.opsCheckCouponStock(args)),
+  );
 }
 
 /**
@@ -1017,6 +1067,36 @@ export function createDirectMcpBackend(runtime: AppRuntime, authContext: AuthCon
       });
       return { policy };
     },
+
+    async opsGetBusinessSummary(input) {
+      for (const id of input.accountIds ?? []) assertApiKeyAccountAllowed(authContext, id);
+      return runtime.opsDigest.previewDigest({
+        adminId,
+        accountIds: input.accountIds,
+        windowHours: input.windowHours,
+        staleDaysThreshold: input.staleDaysThreshold,
+        lowStockThreshold: input.lowStockThreshold,
+      });
+    },
+
+    async opsSendDigestNow(input) {
+      const run = await runtime.opsDigest.sendDigestNow({
+        adminId,
+        scheduleId: input.scheduleId,
+        windowHours: input.windowHours,
+        requestId,
+        traceId,
+      });
+      return { run };
+    },
+
+    async opsCheckCouponStock(input) {
+      if (input.accountId) assertApiKeyAccountAllowed(authContext, input.accountId);
+      const items = await runtime.opsDigest.listCouponStockStatuses(adminId, {
+        accountIds: input.accountId ? [input.accountId] : undefined,
+      });
+      return { items };
+    },
   };
 }
 
@@ -1176,5 +1256,10 @@ export function createHttpProxyMcpBackend(options: {
       linkedMarketRuleId: input.linkedMarketRuleId,
       negotiationNotes: input.negotiationNotes,
     }),
+    opsGetBusinessSummary: (input) => apiCall('POST', '/api/v1/ops/digests/preview', input),
+    opsSendDigestNow: (input) => input.scheduleId
+      ? apiCall('POST', `/api/v1/ops/digests/schedules/${encodeURIComponent(input.scheduleId)}/send-now`, {})
+      : apiCall('POST', '/api/v1/ops/digests/send-now', { windowHours: input.windowHours }),
+    opsCheckCouponStock: (input) => apiCall('GET', `/api/v1/ops/stock-alerts${qs(input)}`),
   };
 }

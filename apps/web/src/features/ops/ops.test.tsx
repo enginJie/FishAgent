@@ -28,26 +28,33 @@ describe('Ops feature (VS-5 Buyer Risk & Product Pricing Policy)', () => {
       deleteBuyerRisk: vi.fn(),
       getProductPricingPolicy: vi.fn(),
       saveProductPricingPolicy: vi.fn(),
+      listDigestSchedules: vi.fn().mockResolvedValue({ items: [] }),
+      createDigestSchedule: vi.fn(),
+      updateDigestSchedule: vi.fn(),
+      deleteDigestSchedule: vi.fn(),
+      previewDigest: vi.fn(),
+      sendDigestNow: vi.fn(),
+      listDigestRuns: vi.fn().mockResolvedValue({ items: [] }),
+      listStockAlerts: vi.fn().mockResolvedValue({ items: [] }),
+      checkStockAlerts: vi.fn(),
+      saveCouponStockAlertRule: vi.fn(),
     };
     const productsApi = {
       list: vi.fn().mockResolvedValue({ items: [], total: 0, page: 1, pageSize: 100, totalPages: 1 }),
     } as unknown as ProductsApi;
 
     const html = renderToStaticMarkup(
-      createElement(
-        ToastProvider,
-        null,
-        createElement(
-          AccountContextProvider,
-          { api: createMockAccountsApi() },
-          createElement(OpsPage, { opsApi, productsApi }),
-        ),
-      ),
+      <ToastProvider>
+        <AccountContextProvider api={createMockAccountsApi()}>
+          <OpsPage opsApi={opsApi} productsApi={productsApi} />
+        </AccountContextProvider>
+      </ToastProvider>,
     );
 
     expect(html).toContain('经营中心');
     expect(html).toContain('买家风控名单');
     expect(html).toContain('商品类型与议价底线');
+    expect(html).toContain('经营日报与库存告警');
     expect(html).toContain('阻断卡密/订单自动发货');
   });
 

@@ -66,8 +66,8 @@ export function resolveRouteAuthPolicy(method: string, path: string): RouteAuthP
   // Coupons
   if (path === '/api/v1/coupons/batches' && upperMethod === 'GET') return { mode: 'scope', scope: 'coupons:read' };
   if (path === '/api/v1/coupons/batches' && upperMethod === 'POST') return { mode: 'scope', scope: 'coupons:write' };
-  if (/^\/api\/v1\/coupons\/batches\/[^/]+(?:\/content)?$/.test(path) && (upperMethod === 'GET' || upperMethod === 'HEAD')) return { mode: 'scope', scope: 'coupons:read' };
-  if (/^\/api\/v1\/coupons\/batches\/[^/]+(?:\/(?:items\/import|bind|unbind|void))?$/.test(path) && (upperMethod === 'POST' || upperMethod === 'PATCH' || upperMethod === 'PUT' || upperMethod === 'DELETE')) return { mode: 'scope', scope: 'coupons:write' };
+  if (/^\/api\/v1\/coupons\/batches\/[^/]+(?:\/(?:content|stock-alert|cost))?$/.test(path) && (upperMethod === 'GET' || upperMethod === 'HEAD')) return { mode: 'scope', scope: 'coupons:read' };
+  if (/^\/api\/v1\/coupons\/batches\/[^/]+(?:\/(?:items\/import|bind|unbind|void|stock-alert|cost))?$/.test(path) && (upperMethod === 'POST' || upperMethod === 'PATCH' || upperMethod === 'PUT' || upperMethod === 'DELETE')) return { mode: 'scope', scope: 'coupons:write' };
 
   // Conversations & Messages
   if (path === '/api/v1/conversations' && upperMethod === 'GET') return { mode: 'scope', scope: 'messages:read' };

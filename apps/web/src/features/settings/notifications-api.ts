@@ -30,6 +30,8 @@ export const NOTIFICATION_EVENT_OPTIONS = [
   { value: 'auto_reply.handoff', label: 'AI 客服转人工' },
   { value: 'auto_reply.price_floor_blocked', label: 'AI 报价触碰底价红线拦截' },
   { value: 'buyer.risk_blocked', label: '买家黑/灰名单拦截自动发货或客服' },
+  { value: 'coupon.low_stock', label: '虚拟卡密低库存 / 耗尽预警' },
+  { value: 'ops.daily_digest', label: '微信定时经营日报 / 周报' },
   { value: 'delivery.failed', label: '订单发货异常' },
 ] as const;
 

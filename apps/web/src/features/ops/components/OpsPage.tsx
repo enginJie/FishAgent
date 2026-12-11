@@ -2,10 +2,11 @@ import { useState } from 'react';
 import type { ProductsApi } from '../../products/api';
 import type { OpsApi } from '../api';
 import { BuyerRiskPanel } from './BuyerRiskPanel';
+import { DigestAndStockPanel } from './DigestAndStockPanel';
 import { ProductPricingPanel } from './ProductPricingPanel';
 import '../ops.css';
 
-type OpsTabKey = 'buyerRisk' | 'pricing';
+type OpsTabKey = 'buyerRisk' | 'pricing' | 'digest';
 
 export function OpsPage({ opsApi, productsApi }: { opsApi: OpsApi; productsApi: ProductsApi }) {
   const [tab, setTab] = useState<OpsTabKey>('buyerRisk');
@@ -14,9 +15,9 @@ export function OpsPage({ opsApi, productsApi }: { opsApi: OpsApi; productsApi: 
     <section className="page-stack ops-page" data-ops-page>
       <div className="ops-header">
         <div>
-          <h1>经营中心 · 实物与虚拟混合风控及底价策略</h1>
+          <h1>经营中心 · 实物与虚拟混合风控、底价与微信日报</h1>
           <p className="ops-header-sub">
-            保护虚拟卡密不被黑名单骗发、守住实物二手砍价底价红线（后续切片将同步扩展经营日报、利润账本与低频流量运营）。
+            保护虚拟卡密不被黑名单骗发、守住实物二手砍价底价红线，并每日自动推送微信经营简报与卡密低库存预警。
           </p>
         </div>
       </div>
@@ -40,12 +41,23 @@ export function OpsPage({ opsApi, productsApi }: { opsApi: OpsApi; productsApi: 
         >
           商品类型与议价底线
         </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={tab === 'digest'}
+          className={`ops-tab ${tab === 'digest' ? 'active' : ''}`}
+          onClick={() => setTab('digest')}
+        >
+          经营日报与库存告警
+        </button>
       </div>
 
       {tab === 'buyerRisk' ? (
         <BuyerRiskPanel api={opsApi} />
-      ) : (
+      ) : tab === 'pricing' ? (
         <ProductPricingPanel opsApi={opsApi} productsApi={productsApi} />
+      ) : (
+        <DigestAndStockPanel api={opsApi} />
       )}
     </section>
   );

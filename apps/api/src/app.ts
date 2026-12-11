@@ -97,6 +97,10 @@ import { MemoryOpsRepository, type OpsRepository } from './ops-repository.js';
 import { PostgresOpsRepository } from './ops-postgres.js';
 import { OpsRiskAndPricingService } from './ops-service.js';
 import type { BuyerRiskLevel } from './ops-domain.js';
+import { MemoryOpsDigestRepository, type OpsDigestRepository } from './ops-digest-repository.js';
+import { PostgresOpsDigestRepository } from './ops-digest-postgres.js';
+import { OpsDigestAndStockService } from './ops-digest-service.js';
+import { OpsDigestAndStockWorker } from './ops-digest-worker.js';
 
 export interface AppRuntime {
   config: AppConfig;
@@ -110,6 +114,9 @@ export interface AppRuntime {
   marketMonitorWorker: MarketMonitorWorker;
   opsRepository: OpsRepository;
   opsRiskPricing: OpsRiskAndPricingService;
+  opsDigestRepository: OpsDigestRepository;
+  opsDigest: OpsDigestAndStockService;
+  opsDigestWorker: OpsDigestAndStockWorker;
   accounts: AccountService;
   coupons: CouponService;
   orders: OrderService;
@@ -199,6 +206,11 @@ export function createApp(config: AppConfig = loadConfig(), options: CreateAppOp
   const marketRepository = store instanceof PostgresStore ? new PostgresMarketRepository(store.pool) : new MemoryMarketRepository();
   const opsRepository: OpsRepository = store instanceof PostgresStore ? new PostgresOpsRepository(store.pool) : new MemoryOpsRepository();
   const opsRiskPricing = new OpsRiskAndPricingService(opsRepository, store, marketRepository, notifications);
+  const opsDigestRepository: OpsDigestRepository = store instanceof PostgresStore ? new PostgresOpsDigestRepository(store.pool) : new MemoryOpsDigestRepository();
+  const opsDigest = new OpsDigestAndStockService(opsDigestRepository, opsRepository, store, marketRepository, notifications);
+  const opsDigestWorker = new OpsDigestAndStockWorker(opsDigest, {
+    onError: (error) => console.error(JSON.stringify({ component: 'ops-digest-worker', event: 'poll_failed', error: error instanceof Error ? error.message : String(error) })),
+  });
   let market!: MarketService;
   const accounts = new AccountService(store, async (input) => {
     const auditId = createId();
@@ -745,7 +757,7 @@ export function createApp(config: AppConfig = loadConfig(), options: CreateAppOp
 
   const server = createServer((request, response) => { void handleRequest(runtime, request, response); });
   const runtime: AppRuntime = {
-    config, store, auth, invites, apiKeys, notifications, notificationDispatchWorker, market, marketMonitorWorker, opsRepository, opsRiskPricing, accounts, coupons, orders, orderDelivery, products, productPublisher, productKnowledgeBase, productAutomation, productAutomationTrigger, productAutomationWorker, paymentEventWorker, productSync, credentials, apiKeyCredentials, openaiSettings, modelProviderRuntime, dashboard, messages, autoReply, autoReplyRepair, autoReplyAgentSettings, autoReplyActivity, redisRealtime, verificationRecoveryBridge, imOwnerServer, workspace, piSkills, workspaceCommands, workspaceRuntime, qrLogin, xianyu, xianyuItemDetail, objectStorage, xianyuIm,
+    config, store, auth, invites, apiKeys, notifications, notificationDispatchWorker, market, marketMonitorWorker, opsRepository, opsRiskPricing, opsDigestRepository, opsDigest, opsDigestWorker, accounts, coupons, orders, orderDelivery, products, productPublisher, productKnowledgeBase, productAutomation, productAutomationTrigger, productAutomationWorker, paymentEventWorker, productSync, credentials, apiKeyCredentials, openaiSettings, modelProviderRuntime, dashboard, messages, autoReply, autoReplyRepair, autoReplyAgentSettings, autoReplyActivity, redisRealtime, verificationRecoveryBridge, imOwnerServer, workspace, piSkills, workspaceCommands, workspaceRuntime, qrLogin, xianyu, xianyuItemDetail, objectStorage, xianyuIm,
     server, verification, verificationRealtime, verificationBrowser, passwordLogin, passwordRelogin,
     async listen() {
       await verification?.coordinator.start();
@@ -757,6 +769,7 @@ export function createApp(config: AppConfig = loadConfig(), options: CreateAppOp
     },
     async close() {
       await marketMonitorWorker.stop();
+      await opsDigestWorker.stop();
       await notificationDispatchWorker.stop();
       await passwordLogin.close();
       await passwordRelogin.stop();
@@ -989,7 +1002,7 @@ async function handleRequest(runtime: AppRuntime, request: IncomingMessage, resp
 }
 
 async function dispatch(runtime: AppRuntime, ctx: RequestContext, response: ServerResponse): Promise<{ statusCode: number; body: unknown } | undefined> {
-  const { auth, invites, apiKeys, notifications, market, opsRiskPricing, accounts, coupons, orders, products, productAutomation, productSync, credentials, apiKeyCredentials, dashboard, messages, workspace, piSkills, store, config, xianyuIm, modelProviderRuntime } = runtime;
+  const { auth, invites, apiKeys, notifications, market, opsRiskPricing, opsDigest, accounts, coupons, orders, products, productAutomation, productSync, credentials, apiKeyCredentials, dashboard, messages, workspace, piSkills, store, config, xianyuIm, modelProviderRuntime } = runtime;
   if (ctx.path === '/api/v1/openapi.json' && ctx.method === 'GET') {
     return { statusCode: 200, body: buildOpenApiSpec(config.publicWebUrl ?? '/') };
   }
@@ -1448,6 +1461,137 @@ async function dispatch(runtime: AppRuntime, ctx: RequestContext, response: Serv
       traceId: ctx.traceId,
     });
     return { statusCode: 200, body: success(ctx, { policy }).body };
+  }
+  // ---- Operations Center: Digests & Coupon Stock Alerts (VS-6) ----
+  if (ctx.path === '/api/v1/ops/digests/schedules' && ctx.method === 'GET') {
+    return { statusCode: 200, body: success(ctx, { items: await opsDigest.listSchedules(authContext.admin.id) }).body };
+  }
+  if (ctx.path === '/api/v1/ops/digests/schedules' && ctx.method === 'POST') {
+    const accountIds = Array.isArray(ctx.body.accountIds) ? ctx.body.accountIds.map(String) : undefined;
+    for (const id of accountIds ?? []) assertApiKeyAccountAllowed(authContext, id);
+    const schedule = await opsDigest.createSchedule({
+      adminId: authContext.admin.id,
+      name: String(ctx.body.name ?? ''),
+      enabled: ctx.body.enabled === undefined ? undefined : Boolean(ctx.body.enabled),
+      cadence: optionalString(ctx.body.cadence),
+      sendHour: ctx.body.sendHour === undefined ? undefined : Number(ctx.body.sendHour),
+      sendMinute: ctx.body.sendMinute === undefined ? undefined : Number(ctx.body.sendMinute),
+      weekday: ctx.body.weekday === undefined ? undefined : Number(ctx.body.weekday),
+      timezone: optionalString(ctx.body.timezone),
+      accountIds,
+      staleDaysThreshold: ctx.body.staleDaysThreshold === undefined ? undefined : Number(ctx.body.staleDaysThreshold),
+      lowStockThreshold: ctx.body.lowStockThreshold === undefined ? undefined : Number(ctx.body.lowStockThreshold),
+      requestId: ctx.requestId,
+      traceId: ctx.traceId,
+    });
+    return { statusCode: 201, body: success(ctx, { schedule }).body };
+  }
+  const digestScheduleMatch = ctx.path.match(/^\/api\/v1\/ops\/digests\/schedules\/([^/]+)$/);
+  if (digestScheduleMatch && ctx.method === 'PATCH') {
+    const accountIds = ctx.body.accountIds === null ? null : Array.isArray(ctx.body.accountIds) ? ctx.body.accountIds.map(String) : undefined;
+    for (const id of accountIds ?? []) assertApiKeyAccountAllowed(authContext, id);
+    const schedule = await opsDigest.updateSchedule({
+      adminId: authContext.admin.id,
+      scheduleId: decodeURIComponent(digestScheduleMatch[1]),
+      name: ctx.body.name === undefined ? undefined : String(ctx.body.name),
+      enabled: ctx.body.enabled === undefined ? undefined : Boolean(ctx.body.enabled),
+      cadence: optionalString(ctx.body.cadence),
+      sendHour: ctx.body.sendHour === undefined ? undefined : Number(ctx.body.sendHour),
+      sendMinute: ctx.body.sendMinute === undefined ? undefined : Number(ctx.body.sendMinute),
+      weekday: ctx.body.weekday === null ? null : ctx.body.weekday === undefined ? undefined : Number(ctx.body.weekday),
+      timezone: optionalString(ctx.body.timezone),
+      accountIds,
+      staleDaysThreshold: ctx.body.staleDaysThreshold === undefined ? undefined : Number(ctx.body.staleDaysThreshold),
+      lowStockThreshold: ctx.body.lowStockThreshold === undefined ? undefined : Number(ctx.body.lowStockThreshold),
+      requestId: ctx.requestId,
+      traceId: ctx.traceId,
+    });
+    return { statusCode: 200, body: success(ctx, { schedule }).body };
+  }
+  if (digestScheduleMatch && ctx.method === 'DELETE') {
+    const deleted = await opsDigest.deleteSchedule(authContext.admin.id, decodeURIComponent(digestScheduleMatch[1]), ctx.requestId, ctx.traceId);
+    return { statusCode: 200, body: success(ctx, deleted).body };
+  }
+  const digestSendNowMatch = ctx.path.match(/^\/api\/v1\/ops\/digests\/schedules\/([^/]+)\/send-now$/);
+  if (digestSendNowMatch && ctx.method === 'POST') {
+    const run = await opsDigest.sendDigestNow({
+      adminId: authContext.admin.id,
+      scheduleId: decodeURIComponent(digestSendNowMatch[1]),
+      requestId: ctx.requestId,
+      traceId: ctx.traceId,
+    });
+    return { statusCode: 200, body: success(ctx, { run }).body };
+  }
+  if (ctx.path === '/api/v1/ops/digests/preview' && ctx.method === 'POST') {
+    const accountIds = Array.isArray(ctx.body.accountIds) ? ctx.body.accountIds.map(String) : undefined;
+    for (const id of accountIds ?? []) assertApiKeyAccountAllowed(authContext, id);
+    const preview = await opsDigest.previewDigest({
+      adminId: authContext.admin.id,
+      accountIds,
+      windowHours: ctx.body.windowHours === undefined ? undefined : Number(ctx.body.windowHours),
+      staleDaysThreshold: ctx.body.staleDaysThreshold === undefined ? undefined : Number(ctx.body.staleDaysThreshold),
+      lowStockThreshold: ctx.body.lowStockThreshold === undefined ? undefined : Number(ctx.body.lowStockThreshold),
+      title: optionalString(ctx.body.title),
+    });
+    return { statusCode: 200, body: success(ctx, preview).body };
+  }
+  if (ctx.path === '/api/v1/ops/digests/send-now' && ctx.method === 'POST') {
+    const accountIds = Array.isArray(ctx.body.accountIds) ? ctx.body.accountIds.map(String) : undefined;
+    for (const id of accountIds ?? []) assertApiKeyAccountAllowed(authContext, id);
+    const run = await opsDigest.sendDigestNow({
+      adminId: authContext.admin.id,
+      accountIds,
+      windowHours: ctx.body.windowHours === undefined ? undefined : Number(ctx.body.windowHours),
+      staleDaysThreshold: ctx.body.staleDaysThreshold === undefined ? undefined : Number(ctx.body.staleDaysThreshold),
+      lowStockThreshold: ctx.body.lowStockThreshold === undefined ? undefined : Number(ctx.body.lowStockThreshold),
+      requestId: ctx.requestId,
+      traceId: ctx.traceId,
+    });
+    return { statusCode: 200, body: success(ctx, { run }).body };
+  }
+  if (ctx.path === '/api/v1/ops/digests/runs' && ctx.method === 'GET') {
+    const limit = ctx.query.limit === undefined ? undefined : Number(ctx.query.limit);
+    const items = await opsDigest.listDigestRuns(authContext.admin.id, Number.isFinite(limit) ? limit : 20);
+    return { statusCode: 200, body: success(ctx, { items }).body };
+  }
+  if (ctx.path === '/api/v1/ops/stock-alerts' && ctx.method === 'GET') {
+    const accountId = optionalString(ctx.query.accountId);
+    if (accountId) assertApiKeyAccountAllowed(authContext, accountId);
+    const items = await opsDigest.listCouponStockStatuses(authContext.admin.id, {
+      accountIds: accountId ? [accountId] : undefined,
+    });
+    return { statusCode: 200, body: success(ctx, { items }).body };
+  }
+  if (ctx.path === '/api/v1/ops/stock-alerts/check' && ctx.method === 'POST') {
+    const accountId = optionalString(ctx.body.accountId);
+    if (accountId) assertApiKeyAccountAllowed(authContext, accountId);
+    const result = await opsDigest.checkAndNotifyLowStock({
+      adminId: authContext.admin.id,
+      accountId,
+    });
+    return { statusCode: 200, body: success(ctx, result).body };
+  }
+  const couponStockAlertMatch = ctx.path.match(/^\/api\/v1\/coupons\/batches\/([^/]+)\/stock-alert$/);
+  if (couponStockAlertMatch && ctx.method === 'GET') {
+    const rule = await opsDigest.getCouponStockAlertRule(authContext.admin.id, decodeURIComponent(couponStockAlertMatch[1]));
+    assertApiKeyAccountAllowed(authContext, rule.accountId);
+    return { statusCode: 200, body: success(ctx, { rule }).body };
+  }
+  if (couponStockAlertMatch && ctx.method === 'PUT') {
+    const batchId = decodeURIComponent(couponStockAlertMatch[1]);
+    const existingBatch = await store.getCouponBatch(authContext.admin.id, batchId);
+    if (existingBatch) assertApiKeyAccountAllowed(authContext, existingBatch.accountId);
+    const rule = await opsDigest.upsertCouponStockAlertRule({
+      adminId: authContext.admin.id,
+      batchId,
+      enabled: ctx.body.enabled === undefined ? undefined : Boolean(ctx.body.enabled),
+      lowStockThreshold: ctx.body.lowStockThreshold === undefined ? undefined : Number(ctx.body.lowStockThreshold),
+      lowDaysThreshold: ctx.body.lowDaysThreshold === undefined ? undefined : Number(ctx.body.lowDaysThreshold),
+      cooldownHours: ctx.body.cooldownHours === undefined ? undefined : Number(ctx.body.cooldownHours),
+      requestId: ctx.requestId,
+      traceId: ctx.traceId,
+    });
+    return { statusCode: 200, body: success(ctx, { rule }).body };
   }
   if (ctx.path === '/api/v1/verification-sessions' || ctx.path.startsWith('/api/v1/verification-sessions/')) {
     if (!runtime.verification || !runtime.verificationRealtime) throw new ServiceError(503, 'VERIFICATION_DISABLED', '远程验证未启用');

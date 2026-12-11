@@ -185,6 +185,26 @@ export function buildOpenApiSpec(serverUrl = '/'): Record<string, unknown> {
         get: { summary: '获取商品实物/虚拟属性与结构化议价底线', 'x-required-scope': 'products:read', responses: { '200': { description: 'Pricing policy' } } },
         put: { summary: '配置商品实物/虚拟属性、首轮可让价、绝对底价红线与库龄放宽规则', 'x-required-scope': 'products:write', responses: { '200': { description: 'Pricing policy updated' } } },
       },
+      '/api/v1/ops/digests/schedules': {
+        get: { summary: '列出定时经营日报/周报日程', 'x-required-scope': 'ops:read', responses: { '200': { description: 'Digest schedules' } } },
+        post: { summary: '创建定时微信经营日报/周报日程', 'x-required-scope': 'ops:write', responses: { '201': { description: 'Schedule created' } } },
+      },
+      '/api/v1/ops/digests/preview': {
+        post: { summary: '实时生成经营汇总与 Markdown 简报预览', 'x-required-scope': 'ops:read', responses: { '200': { description: 'Digest preview' } } },
+      },
+      '/api/v1/ops/digests/send-now': {
+        post: { summary: '立即生成并推送一次经营简报至通知渠道', 'x-required-scope': 'ops:write', responses: { '200': { description: 'Digest sent' } } },
+      },
+      '/api/v1/ops/stock-alerts': {
+        get: { summary: '查看虚拟卡密批次库存水位、7日消耗与预计可售天数', 'x-required-scope': 'ops:read', responses: { '200': { description: 'Stock statuses' } } },
+      },
+      '/api/v1/ops/stock-alerts/check': {
+        post: { summary: '立即执行一次卡密低库存巡检并推送告警', 'x-required-scope': 'ops:write', responses: { '200': { description: 'Check result' } } },
+      },
+      '/api/v1/coupons/batches/{batchId}/stock-alert': {
+        get: { summary: '查看指定卡密批次的低库存告警阈值配置', 'x-required-scope': 'coupons:read', responses: { '200': { description: 'Alert rule' } } },
+        put: { summary: '配置指定卡密批次的低库存张数、可售天数与冷却时间', 'x-required-scope': 'coupons:write', responses: { '200': { description: 'Alert rule saved' } } },
+      },
     },
   };
 }

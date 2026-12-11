@@ -9,6 +9,8 @@ export const NOTIFICATION_EVENT_TYPES = [
   'auto_reply.handoff',
   'auto_reply.price_floor_blocked',
   'buyer.risk_blocked',
+  'coupon.low_stock',
+  'ops.daily_digest',
   'delivery.failed',
   'system.test',
 ] as const;

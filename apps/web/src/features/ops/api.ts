@@ -1,4 +1,14 @@
-import type { BuyerRiskEntryVM, BuyerRiskLevelVM, GoodsKindVM, ProductPricingPolicyVM } from './types';
+import type {
+  BuyerRiskEntryVM,
+  BuyerRiskLevelVM,
+  CouponStockStatusVM,
+  DigestCadenceVM,
+  DigestRunVM,
+  DigestScheduleVM,
+  GoodsKindVM,
+  OpsBusinessSummaryVM,
+  ProductPricingPolicyVM,
+} from './types';
 
 interface Transport {
   get<T>(path: string): Promise<T>;
@@ -68,6 +78,26 @@ export interface OpsApi {
     linkedMarketRuleId?: string | null;
     negotiationNotes?: string | null;
   }): Promise<{ policy: ProductPricingPolicyVM }>;
+  listDigestSchedules(): Promise<{ items: DigestScheduleVM[] }>;
+  createDigestSchedule(input: {
+    name: string;
+    cadence: DigestCadenceVM;
+    sendHour: number;
+    sendMinute: number;
+    weekday?: number;
+    timezone?: string;
+    staleDaysThreshold?: number;
+    lowStockThreshold?: number;
+    enabled?: boolean;
+  }): Promise<{ schedule: DigestScheduleVM }>;
+  updateDigestSchedule(id: string, patch: Partial<{ name: string; enabled: boolean; cadence: DigestCadenceVM; sendHour: number; sendMinute: number }>): Promise<{ schedule: DigestScheduleVM }>;
+  deleteDigestSchedule(id: string): Promise<{ deleted: true; id: string }>;
+  previewDigest(input?: { windowHours?: number }): Promise<{ summary: OpsBusinessSummaryVM; markdownBody: string }>;
+  sendDigestNow(input?: { scheduleId?: string; windowHours?: number }): Promise<{ run: DigestRunVM }>;
+  listDigestRuns(limit?: number): Promise<{ items: DigestRunVM[] }>;
+  listStockAlerts(accountId?: string): Promise<{ items: CouponStockStatusVM[] }>;
+  checkStockAlerts(accountId?: string): Promise<{ checked: number; alerted: number; lowStockBatches: CouponStockStatusVM[] }>;
+  saveCouponStockAlertRule(batchId: string, input: { enabled?: boolean; lowStockThreshold?: number; lowDaysThreshold?: number; cooldownHours?: number }): Promise<{ rule: unknown }>;
 }
 
 export function createOpsApi(transport: Transport): OpsApi {
@@ -89,6 +119,39 @@ export function createOpsApi(transport: Transport): OpsApi {
     },
     async saveProductPricingPolicy(productId, input) {
       return unwrap(await transport.put(`/api/v1/products/${encodeURIComponent(productId)}/pricing-policy`, input));
+    },
+    async listDigestSchedules() {
+      return unwrap(await transport.get('/api/v1/ops/digests/schedules'));
+    },
+    async createDigestSchedule(input) {
+      return unwrap(await transport.post('/api/v1/ops/digests/schedules', input));
+    },
+    async updateDigestSchedule(id, patch) {
+      return unwrap(await transport.patch(`/api/v1/ops/digests/schedules/${encodeURIComponent(id)}`, patch));
+    },
+    async deleteDigestSchedule(id) {
+      return unwrap(await transport.delete(`/api/v1/ops/digests/schedules/${encodeURIComponent(id)}`));
+    },
+    async previewDigest(input = {}) {
+      return unwrap(await transport.post('/api/v1/ops/digests/preview', input));
+    },
+    async sendDigestNow(input = {}) {
+      if (input.scheduleId) {
+        return unwrap(await transport.post(`/api/v1/ops/digests/schedules/${encodeURIComponent(input.scheduleId)}/send-now`, {}));
+      }
+      return unwrap(await transport.post('/api/v1/ops/digests/send-now', { windowHours: input.windowHours }));
+    },
+    async listDigestRuns(limit = 15) {
+      return unwrap(await transport.get(`/api/v1/ops/digests/runs${qs({ limit })}`));
+    },
+    async listStockAlerts(accountId) {
+      return unwrap(await transport.get(`/api/v1/ops/stock-alerts${qs({ accountId })}`));
+    },
+    async checkStockAlerts(accountId) {
+      return unwrap(await transport.post('/api/v1/ops/stock-alerts/check', { accountId }));
+    },
+    async saveCouponStockAlertRule(batchId, input) {
+      return unwrap(await transport.put(`/api/v1/coupons/batches/${encodeURIComponent(batchId)}/stock-alert`, input));
     },
   };
 }
