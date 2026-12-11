@@ -32,6 +32,7 @@ export const NOTIFICATION_EVENT_OPTIONS = [
   { value: 'buyer.risk_blocked', label: '买家黑/灰名单拦截自动发货或客服' },
   { value: 'coupon.low_stock', label: '虚拟卡密低库存 / 耗尽预警' },
   { value: 'ops.daily_digest', label: '微信定时经营日报 / 周报' },
+  { value: 'ops.listing_growth', label: '滞销调价建议 / 流量运营熔断' },
   { value: 'delivery.failed', label: '订单发货异常' },
 ] as const;
 

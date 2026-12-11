@@ -60,6 +60,14 @@ describe('Ops feature (VS-5 Buyer Risk & Product Pricing Policy)', () => {
       }),
       saveProductCostProfile: vi.fn(),
       saveCouponBatchCost: vi.fn(),
+      getGrowthPolicy: vi.fn(),
+      saveGrowthPolicy: vi.fn(),
+      getGrowthDiagnostics: vi.fn(),
+      scanGrowthDiagnostics: vi.fn(),
+      listGrowthJobs: vi.fn(),
+      approveGrowthJob: vi.fn(),
+      rejectGrowthJob: vi.fn(),
+      polishProductNow: vi.fn(),
     };
     const productsApi = {
       list: vi.fn().mockResolvedValue({ items: [], total: 0, page: 1, pageSize: 100, totalPages: 1 }),
@@ -78,6 +86,7 @@ describe('Ops feature (VS-5 Buyer Risk & Product Pricing Policy)', () => {
     expect(html).toContain('买家风控名单');
     expect(html).toContain('商品类型与议价底线');
     expect(html).toContain('经营日报与库存告警');
+    expect(html).toContain('流量运营（擦亮与调价）');
     expect(html).toContain('真实利润总览');
   });
 

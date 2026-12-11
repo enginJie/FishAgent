@@ -232,6 +232,25 @@ export function buildOpenApiSpec(serverUrl = '/'): Record<string, unknown> {
       '/api/v1/ops/ledger/export.csv': {
         get: { summary: '导出 UTF-8 BOM 利润台账 CSV 文件', 'x-required-scope': 'ops:read', responses: { '200': { description: 'CSV file' } } },
       },
+      '/api/v1/ops/growth/accounts/{accountId}/policy': {
+        get: { summary: '查看账号低频擦亮与阶梯调价安全策略', 'x-required-scope': 'ops:read', responses: { '200': { description: 'Growth policy' } } },
+        put: { summary: '更新账号低频擦亮时间窗、日上限与调价步长策略', 'x-required-scope': 'ops:write', responses: { '200': { description: 'Policy updated' } } },
+      },
+      '/api/v1/ops/growth/diagnostics': {
+        get: { summary: '查看在售商品滞销与行情偏离诊断', 'x-required-scope': 'ops:read', responses: { '200': { description: 'Diagnostics' } } },
+      },
+      '/api/v1/ops/growth/diagnostics/scan': {
+        post: { summary: '执行滞销诊断并生成待审批阶梯降价建议（严守底价红线）', 'x-required-scope': 'ops:write', responses: { '200': { description: 'Diagnostics & created jobs' } } },
+      },
+      '/api/v1/ops/growth/jobs': {
+        get: { summary: '查询商品擦亮/调价审批与执行任务记录', 'x-required-scope': 'ops:read', responses: { '200': { description: 'Jobs' } } },
+      },
+      '/api/v1/ops/growth/jobs/{jobId}/approve': {
+        post: { summary: '审批并执行指定滞销调价或擦亮任务', 'x-required-scope': 'ops:write', responses: { '200': { description: 'Job executed' } } },
+      },
+      '/api/v1/ops/growth/products/{productId}/polish-now': {
+        post: { summary: '触发单件商品低频擦亮（支持 dryRun 演练）', 'x-required-scope': 'ops:write', responses: { '200': { description: 'Polish job result' } } },
+      },
     },
   };
 }

@@ -53,6 +53,9 @@ export interface FishAgentMcpBackend {
   opsGetProfitSummary(input: { accountId?: string; goodsKind?: 'physical' | 'virtual'; from?: string; to?: string }): Promise<unknown>;
   opsGetInventoryAging(input: { accountId?: string }): Promise<unknown>;
   opsUpdateOrderCost(input: { orderId: string; goodsKind?: 'physical' | 'virtual'; refundYuan?: number; itemCostYuan?: number; shippingCostYuan?: number; extraCostYuan?: number; platformFeeYuan?: number; note?: string | null }): Promise<unknown>;
+  opsListStaleListings(input: { accountId?: string; enqueueSuggestions?: boolean }): Promise<unknown>;
+  opsApproveListingAction(input: { jobId: string }): Promise<unknown>;
+  opsPolishListing(input: { productId: string; dryRun?: boolean }): Promise<unknown>;
   authorize(meta: McpToolCallMeta): Promise<void>;
   audit?(meta: McpToolCallMeta, args: Record<string, unknown>, ok: boolean, errorCode?: string): Promise<void>;
 }
@@ -714,6 +717,57 @@ export function registerFishAgentMcpTools(server: McpServer, backend: FishAgentM
       return backend.opsUpdateOrderCost(rest);
     }),
   );
+
+  // ---- Operations Center: Listing Growth Ops (VS-8) ----
+  server.registerTool(
+    'ops_list_stale_listings',
+    {
+      title: '诊断滞销商品与偏离行情的调价建议',
+      description: '纯本地分析在售商品的上架天数、近期想要变化、与关联 7d 行情中位价的偏离度及安全建议价（严格不低于商品绝对底价）。',
+      inputSchema: {
+        accountId: z.string().uuid().optional(),
+        enqueueSuggestions: z.boolean().optional().describe('是否同步生成待审批阶梯调价任务'),
+      },
+    },
+    async (args) => runTool(backend, { toolName: 'ops_list_stale_listings', requiredScope: 'ops:read' }, args, () => backend.opsListStaleListings(args)),
+  );
+
+  server.registerTool(
+    'ops_approve_listing_action',
+    {
+      title: '审批并执行滞销阶梯调价/擦亮任务（需确认）',
+      description: '审批指定 listing_action_job 并按账号低频安全策略执行（dry_run 模式仅演练，live 模式受底价红线、每日上限与风控熔断保护）。必须传 confirmed=true。',
+      inputSchema: {
+        jobId: z.string().uuid(),
+        confirmed: z.boolean().describe('必须显式为 true，确认审批执行该商品运营动作'),
+      },
+    },
+    async (args) => runTool(backend, { toolName: 'ops_approve_listing_action', requiredScope: 'ops:write' }, args, async () => {
+      if (args.confirmed !== true) {
+        throw new ServiceError(409, 'CONFIRMATION_REQUIRED', '审批执行商品调价/擦亮会触发账号外发动作，必须先向用户确认并传入 confirmed=true');
+      }
+      return backend.opsApproveListingAction({ jobId: args.jobId });
+    }),
+  );
+
+  server.registerTool(
+    'ops_polish_listing',
+    {
+      title: '触发单件商品低频擦亮（需确认）',
+      description: '对指定商品执行一次低频擦亮（受账号权限开关、单品 24h 冷却、单账号每日上限与风控熔断保护，支持 dryRun 演练）。必须传 confirmed=true。',
+      inputSchema: {
+        productId: z.string().uuid(),
+        dryRun: z.boolean().optional(),
+        confirmed: z.boolean().describe('必须显式为 true，确认触发商品擦亮'),
+      },
+    },
+    async (args) => runTool(backend, { toolName: 'ops_polish_listing', requiredScope: 'ops:write' }, args, async () => {
+      if (args.confirmed !== true) {
+        throw new ServiceError(409, 'CONFIRMATION_REQUIRED', '触发商品擦亮必须先向用户确认并传入 confirmed=true');
+      }
+      return backend.opsPolishListing({ productId: args.productId, dryRun: args.dryRun });
+    }),
+  );
 }
 
 /**
@@ -1181,6 +1235,33 @@ export function createDirectMcpBackend(runtime: AppRuntime, authContext: AuthCon
       });
       return { entry };
     },
+
+    async opsListStaleListings(input) {
+      if (input.accountId) assertApiKeyAccountAllowed(authContext, input.accountId);
+      return runtime.opsGrowth.scanDiagnostics({
+        adminId,
+        accountId: input.accountId,
+        enqueueSuggestions: input.enqueueSuggestions === true,
+      });
+    },
+
+    async opsApproveListingAction(input) {
+      const job = await runtime.opsGrowth.approveJob({ adminId, jobId: input.jobId, requestId, traceId });
+      return { job };
+    },
+
+    async opsPolishListing(input) {
+      const prod = await runtime.store.getProduct(adminId, input.productId);
+      if (prod) assertApiKeyAccountAllowed(authContext, prod.accountId);
+      const job = await runtime.opsGrowth.polishProductNow({
+        adminId,
+        productId: input.productId,
+        dryRun: input.dryRun,
+        requestId,
+        traceId,
+      });
+      return { job };
+    },
   };
 }
 
@@ -1356,5 +1437,10 @@ export function createHttpProxyMcpBackend(options: {
       platformFeeMinor: input.platformFeeYuan === undefined ? undefined : Math.round(input.platformFeeYuan * 100),
       note: input.note,
     }),
+    opsListStaleListings: (input) => input.enqueueSuggestions
+      ? apiCall('POST', '/api/v1/ops/growth/diagnostics/scan', { accountId: input.accountId })
+      : apiCall('GET', `/api/v1/ops/growth/diagnostics${qs({ accountId: input.accountId })}`),
+    opsApproveListingAction: (input) => apiCall('POST', `/api/v1/ops/growth/jobs/${encodeURIComponent(input.jobId)}/approve`, {}),
+    opsPolishListing: (input) => apiCall('POST', `/api/v1/ops/growth/products/${encodeURIComponent(input.productId)}/polish-now`, { dryRun: input.dryRun }),
   };
 }

@@ -104,6 +104,12 @@ import { OpsDigestAndStockWorker } from './ops-digest-worker.js';
 import { MemoryOpsLedgerRepository, type OpsLedgerRepository } from './ops-ledger-repository.js';
 import { PostgresOpsLedgerRepository } from './ops-ledger-postgres.js';
 import { OpsProfitLedgerService } from './ops-ledger-service.js';
+import { MemoryOpsGrowthRepository, type OpsGrowthRepository } from './ops-growth-repository.js';
+import { PostgresOpsGrowthRepository } from './ops-growth-postgres.js';
+import { ListingGrowthService } from './ops-growth-service.js';
+import { ListingGrowthWorker } from './ops-growth-worker.js';
+import { XianyuListingOpsAdapter, type XianyuListingOpsPort } from './xianyu-listing-ops.js';
+import type { ListingActionJobStatus, ListingActionKind } from './ops-growth-domain.js';
 
 export interface AppRuntime {
   config: AppConfig;
@@ -122,6 +128,9 @@ export interface AppRuntime {
   opsDigestWorker: OpsDigestAndStockWorker;
   opsLedgerRepository: OpsLedgerRepository;
   opsLedger: OpsProfitLedgerService;
+  opsGrowthRepository: OpsGrowthRepository;
+  opsGrowth: ListingGrowthService;
+  opsGrowthWorker: ListingGrowthWorker;
   accounts: AccountService;
   coupons: CouponService;
   orders: OrderService;
@@ -178,6 +187,7 @@ export interface CreateAppOptions {
   notificationFetch?: typeof fetch;
   marketSearchPort?: MarketSearchPort;
   marketInquirePort?: MarketInquirePort;
+  listingOpsPort?: XianyuListingOpsPort;
   marketModelClientResolver?: (adminId: string, accountId: string) => Promise<ModelClient | undefined>;
 }
 
@@ -643,6 +653,12 @@ export function createApp(config: AppConfig = loadConfig(), options: CreateAppOp
   const productPublisher = new ProductPublishService(xianyu, products, resolveAccountModelClient, productAudit);
   const productKnowledgeBase = new ProductKnowledgeBaseService(store, products, resolveAccountModelClient, productAudit);
   const marketSearchPort = options.marketSearchPort ?? new XianyuMarketSearchAdapter(xianyu);
+  const opsGrowthRepository: OpsGrowthRepository = store instanceof PostgresStore ? new PostgresOpsGrowthRepository(store.pool) : new MemoryOpsGrowthRepository();
+  const listingOpsPort: XianyuListingOpsPort = options.listingOpsPort ?? new XianyuListingOpsAdapter(xianyu);
+  const opsGrowth = new ListingGrowthService(opsGrowthRepository, opsRiskPricing, store, listingOpsPort, notifications);
+  const opsGrowthWorker = new ListingGrowthWorker(opsGrowth, {
+    onError: (error) => console.error(JSON.stringify({ component: 'ops-growth-worker', event: 'poll_failed', error: error instanceof Error ? error.message : String(error) })),
+  });
   const marketDealEvaluator = new MarketDealEvaluator(
     options.marketModelClientResolver ?? (async (adminId, accountId) => {
       try {
@@ -778,7 +794,7 @@ export function createApp(config: AppConfig = loadConfig(), options: CreateAppOp
 
   const server = createServer((request, response) => { void handleRequest(runtime, request, response); });
   const runtime: AppRuntime = {
-    config, store, auth, invites, apiKeys, notifications, notificationDispatchWorker, market, marketMonitorWorker, opsRepository, opsRiskPricing, opsDigestRepository, opsDigest, opsDigestWorker, opsLedgerRepository, opsLedger, accounts, coupons, orders, orderDelivery, products, productPublisher, productKnowledgeBase, productAutomation, productAutomationTrigger, productAutomationWorker, paymentEventWorker, productSync, credentials, apiKeyCredentials, openaiSettings, modelProviderRuntime, dashboard, messages, autoReply, autoReplyRepair, autoReplyAgentSettings, autoReplyActivity, redisRealtime, verificationRecoveryBridge, imOwnerServer, workspace, piSkills, workspaceCommands, workspaceRuntime, qrLogin, xianyu, xianyuItemDetail, objectStorage, xianyuIm,
+    config, store, auth, invites, apiKeys, notifications, notificationDispatchWorker, market, marketMonitorWorker, opsRepository, opsRiskPricing, opsDigestRepository, opsDigest, opsDigestWorker, opsLedgerRepository, opsLedger, opsGrowthRepository, opsGrowth, opsGrowthWorker, accounts, coupons, orders, orderDelivery, products, productPublisher, productKnowledgeBase, productAutomation, productAutomationTrigger, productAutomationWorker, paymentEventWorker, productSync, credentials, apiKeyCredentials, openaiSettings, modelProviderRuntime, dashboard, messages, autoReply, autoReplyRepair, autoReplyAgentSettings, autoReplyActivity, redisRealtime, verificationRecoveryBridge, imOwnerServer, workspace, piSkills, workspaceCommands, workspaceRuntime, qrLogin, xianyu, xianyuItemDetail, objectStorage, xianyuIm,
     server, verification, verificationRealtime, verificationBrowser, passwordLogin, passwordRelogin,
     async listen() {
       await verification?.coordinator.start();
@@ -791,6 +807,7 @@ export function createApp(config: AppConfig = loadConfig(), options: CreateAppOp
     async close() {
       await marketMonitorWorker.stop();
       await opsDigestWorker.stop();
+      await opsGrowthWorker.stop();
       await notificationDispatchWorker.stop();
       await passwordLogin.close();
       await passwordRelogin.stop();
@@ -1023,7 +1040,7 @@ async function handleRequest(runtime: AppRuntime, request: IncomingMessage, resp
 }
 
 async function dispatch(runtime: AppRuntime, ctx: RequestContext, response: ServerResponse): Promise<{ statusCode: number; body: unknown } | undefined> {
-  const { auth, invites, apiKeys, notifications, market, opsRiskPricing, opsDigest, opsLedger, accounts, coupons, orders, products, productAutomation, productSync, credentials, apiKeyCredentials, dashboard, messages, workspace, piSkills, store, config, xianyuIm, modelProviderRuntime } = runtime;
+  const { auth, invites, apiKeys, notifications, market, opsRiskPricing, opsDigest, opsLedger, opsGrowth, accounts, coupons, orders, products, productAutomation, productSync, credentials, apiKeyCredentials, dashboard, messages, workspace, piSkills, store, config, xianyuIm, modelProviderRuntime } = runtime;
   if (ctx.path === '/api/v1/openapi.json' && ctx.method === 'GET') {
     return { statusCode: 200, body: buildOpenApiSpec(config.publicWebUrl ?? '/') };
   }
@@ -1756,6 +1773,83 @@ async function dispatch(runtime: AppRuntime, ctx: RequestContext, response: Serv
     response.setHeader('Content-Disposition', 'attachment; filename="fishagent-profit-ledger.csv"');
     response.end(csv);
     return undefined;
+  }
+  // ---- Operations Center: Listing Growth Ops (Polish & Stale Step-Down) (VS-8) ----
+  const growthPolicyMatch = ctx.path.match(/^\/api\/v1\/ops\/growth\/accounts\/([^/]+)\/policy$/);
+  if (growthPolicyMatch && ctx.method === 'GET') {
+    const accountId = decodeURIComponent(growthPolicyMatch[1]);
+    assertApiKeyAccountAllowed(authContext, accountId);
+    const policy = await opsGrowth.getPolicy(authContext.admin.id, accountId);
+    return { statusCode: 200, body: success(ctx, { policy }).body };
+  }
+  if (growthPolicyMatch && ctx.method === 'PUT') {
+    const accountId = decodeURIComponent(growthPolicyMatch[1]);
+    assertApiKeyAccountAllowed(authContext, accountId);
+    const policy = await opsGrowth.upsertPolicy({
+      adminId: authContext.admin.id,
+      accountId,
+      allowPolish: ctx.body.allowPolish === undefined ? undefined : Boolean(ctx.body.allowPolish),
+      allowPriceStepDown: ctx.body.allowPriceStepDown === undefined ? undefined : Boolean(ctx.body.allowPriceStepDown),
+      executionMode: optionalString(ctx.body.executionMode),
+      polishWindowStart: optionalString(ctx.body.polishWindowStart),
+      polishWindowEnd: optionalString(ctx.body.polishWindowEnd),
+      maxPolishPerDay: ctx.body.maxPolishPerDay === undefined ? undefined : Number(ctx.body.maxPolishPerDay),
+      maxRepricePerDay: ctx.body.maxRepricePerDay === undefined ? undefined : Number(ctx.body.maxRepricePerDay),
+      minActionGapSeconds: ctx.body.minActionGapSeconds === undefined ? undefined : Number(ctx.body.minActionGapSeconds),
+      staleDaysThreshold: ctx.body.staleDaysThreshold === undefined ? undefined : Number(ctx.body.staleDaysThreshold),
+      stepDownPct: ctx.body.stepDownPct === undefined ? undefined : Number(ctx.body.stepDownPct),
+      stepDownCooldownHours: ctx.body.stepDownCooldownHours === undefined ? undefined : Number(ctx.body.stepDownCooldownHours),
+      clearCooldown: ctx.body.clearCooldown === true,
+      requestId: ctx.requestId,
+      traceId: ctx.traceId,
+    });
+    return { statusCode: 200, body: success(ctx, { policy }).body };
+  }
+  if (ctx.path === '/api/v1/ops/growth/diagnostics' && ctx.method === 'GET') {
+    const accountId = optionalString(ctx.query.accountId);
+    if (accountId) assertApiKeyAccountAllowed(authContext, accountId);
+    const result = await opsGrowth.scanDiagnostics({ adminId: authContext.admin.id, accountId, enqueueSuggestions: false });
+    return { statusCode: 200, body: success(ctx, result).body };
+  }
+  if (ctx.path === '/api/v1/ops/growth/diagnostics/scan' && ctx.method === 'POST') {
+    const accountId = optionalString(ctx.body.accountId);
+    if (accountId) assertApiKeyAccountAllowed(authContext, accountId);
+    const result = await opsGrowth.scanDiagnostics({ adminId: authContext.admin.id, accountId, enqueueSuggestions: true });
+    return { statusCode: 200, body: success(ctx, result).body };
+  }
+  if (ctx.path === '/api/v1/ops/growth/jobs' && ctx.method === 'GET') {
+    const accountId = optionalString(ctx.query.accountId);
+    if (accountId) assertApiKeyAccountAllowed(authContext, accountId);
+    const limit = ctx.query.limit === undefined ? undefined : Number(ctx.query.limit);
+    const items = await opsGrowth.listJobs(authContext.admin.id, {
+      accountId,
+      status: optionalString(ctx.query.status) as ListingActionJobStatus | undefined,
+      actionKind: optionalString(ctx.query.actionKind) as ListingActionKind | undefined,
+      limit: Number.isFinite(limit) ? limit : undefined,
+    });
+    return { statusCode: 200, body: success(ctx, { items }).body };
+  }
+  const growthJobActionMatch = ctx.path.match(/^\/api\/v1\/ops\/growth\/jobs\/([^/]+)\/(approve|reject)$/);
+  if (growthJobActionMatch && ctx.method === 'POST') {
+    const jobId = decodeURIComponent(growthJobActionMatch[1]);
+    const job = growthJobActionMatch[2] === 'approve'
+      ? await opsGrowth.approveJob({ adminId: authContext.admin.id, jobId, requestId: ctx.requestId, traceId: ctx.traceId })
+      : await opsGrowth.rejectJob(authContext.admin.id, jobId, ctx.requestId, ctx.traceId);
+    return { statusCode: 200, body: success(ctx, { job }).body };
+  }
+  const growthPolishMatch = ctx.path.match(/^\/api\/v1\/ops\/growth\/products\/([^/]+)\/polish-now$/);
+  if (growthPolishMatch && ctx.method === 'POST') {
+    const productId = decodeURIComponent(growthPolishMatch[1]);
+    const prod = await store.getProduct(authContext.admin.id, productId);
+    if (prod) assertApiKeyAccountAllowed(authContext, prod.accountId);
+    const job = await opsGrowth.polishProductNow({
+      adminId: authContext.admin.id,
+      productId,
+      dryRun: ctx.body.dryRun === true,
+      requestId: ctx.requestId,
+      traceId: ctx.traceId,
+    });
+    return { statusCode: 200, body: success(ctx, { job }).body };
   }
   if (ctx.path === '/api/v1/verification-sessions' || ctx.path.startsWith('/api/v1/verification-sessions/')) {
     if (!runtime.verification || !runtime.verificationRealtime) throw new ServiceError(503, 'VERIFICATION_DISABLED', '远程验证未启用');

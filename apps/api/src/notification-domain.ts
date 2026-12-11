@@ -11,6 +11,7 @@ export const NOTIFICATION_EVENT_TYPES = [
   'buyer.risk_blocked',
   'coupon.low_stock',
   'ops.daily_digest',
+  'ops.listing_growth',
   'delivery.failed',
   'system.test',
 ] as const;

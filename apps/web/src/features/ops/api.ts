@@ -8,6 +8,10 @@ import type {
   GoodsKindVM,
   InventoryAgingVM,
   LedgerSettingsVM,
+  ListingActionJobVM,
+  ListingDiagnosticVM,
+  ListingExecutionModeVM,
+  ListingGrowthPolicyVM,
   OpsBusinessSummaryVM,
   OrderLedgerEntryVM,
   ProductPricingPolicyVM,
@@ -110,6 +114,27 @@ export interface OpsApi {
   getInventoryAging(accountId?: string): Promise<{ aging: InventoryAgingVM }>;
   saveProductCostProfile(productId: string, input: { purchaseCostMinor?: number | null; refurbishCostMinor?: number; defaultShippingCostMinor?: number | null; quantityOnHand?: number; sourceNote?: string | null }): Promise<{ profile: unknown }>;
   saveCouponBatchCost(batchId: string, input: { unitCostMinor: number; supplierNote?: string | null }): Promise<{ cost: unknown }>;
+  getGrowthPolicy(accountId: string): Promise<{ policy: ListingGrowthPolicyVM }>;
+  saveGrowthPolicy(accountId: string, input: Partial<{
+    allowPolish: boolean;
+    allowPriceStepDown: boolean;
+    executionMode: ListingExecutionModeVM;
+    polishWindowStart: string;
+    polishWindowEnd: string;
+    maxPolishPerDay: number;
+    maxRepricePerDay: number;
+    minActionGapSeconds: number;
+    staleDaysThreshold: number;
+    stepDownPct: number;
+    stepDownCooldownHours: number;
+    clearCooldown: boolean;
+  }>): Promise<{ policy: ListingGrowthPolicyVM }>;
+  getGrowthDiagnostics(accountId?: string): Promise<{ items: ListingDiagnosticVM[]; jobsCreated: number }>;
+  scanGrowthDiagnostics(accountId?: string): Promise<{ items: ListingDiagnosticVM[]; jobsCreated: number }>;
+  listGrowthJobs(accountId?: string): Promise<{ items: ListingActionJobVM[] }>;
+  approveGrowthJob(jobId: string): Promise<{ job: ListingActionJobVM }>;
+  rejectGrowthJob(jobId: string): Promise<{ job: ListingActionJobVM }>;
+  polishProductNow(productId: string, dryRun?: boolean): Promise<{ job: ListingActionJobVM }>;
 }
 
 export function createOpsApi(transport: Transport): OpsApi {
@@ -188,6 +213,30 @@ export function createOpsApi(transport: Transport): OpsApi {
     },
     async saveCouponBatchCost(batchId, input) {
       return unwrap(await transport.put(`/api/v1/coupons/batches/${encodeURIComponent(batchId)}/cost`, input));
+    },
+    async getGrowthPolicy(accountId) {
+      return unwrap(await transport.get(`/api/v1/ops/growth/accounts/${encodeURIComponent(accountId)}/policy`));
+    },
+    async saveGrowthPolicy(accountId, input) {
+      return unwrap(await transport.put(`/api/v1/ops/growth/accounts/${encodeURIComponent(accountId)}/policy`, input));
+    },
+    async getGrowthDiagnostics(accountId) {
+      return unwrap(await transport.get(`/api/v1/ops/growth/diagnostics${qs({ accountId })}`));
+    },
+    async scanGrowthDiagnostics(accountId) {
+      return unwrap(await transport.post('/api/v1/ops/growth/diagnostics/scan', { accountId }));
+    },
+    async listGrowthJobs(accountId) {
+      return unwrap(await transport.get(`/api/v1/ops/growth/jobs${qs({ accountId })}`));
+    },
+    async approveGrowthJob(jobId) {
+      return unwrap(await transport.post(`/api/v1/ops/growth/jobs/${encodeURIComponent(jobId)}/approve`, {}));
+    },
+    async rejectGrowthJob(jobId) {
+      return unwrap(await transport.post(`/api/v1/ops/growth/jobs/${encodeURIComponent(jobId)}/reject`, {}));
+    },
+    async polishProductNow(productId, dryRun = false) {
+      return unwrap(await transport.post(`/api/v1/ops/growth/products/${encodeURIComponent(productId)}/polish-now`, { dryRun }));
     },
   };
 }

@@ -219,3 +219,61 @@ export interface InventoryAgingVM {
     }>;
   };
 }
+
+export type ListingExecutionModeVM = 'dry_run' | 'approval_required' | 'auto';
+
+export interface ListingGrowthPolicyVM {
+  accountId: string;
+  adminId: string;
+  allowPolish: boolean;
+  allowPriceStepDown: boolean;
+  executionMode: ListingExecutionModeVM;
+  polishWindowStart: string;
+  polishWindowEnd: string;
+  maxPolishPerDay: number;
+  maxRepricePerDay: number;
+  minActionGapSeconds: number;
+  staleDaysThreshold: number;
+  stepDownPct: number;
+  stepDownCooldownHours: number;
+  cooldownUntil?: string;
+  updatedAt: string;
+}
+
+export interface ListingDiagnosticVM {
+  productId: string;
+  accountId: string;
+  externalProductRef?: string;
+  title: string;
+  goodsKind: GoodsKindVM;
+  currentPriceMinor?: number;
+  hardFloorMinor?: number;
+  marketMedian7dMinor?: number;
+  overMarketPct?: number;
+  ageDays: number;
+  wantDelta7d?: number;
+  isStale: boolean;
+  isOverpriced: boolean;
+  suggestedTargetPriceMinor?: number;
+  blockedByHardFloor: boolean;
+  diagnosisSummary: string;
+  itemUrl?: string;
+}
+
+export interface ListingActionJobVM {
+  id: string;
+  accountId: string;
+  productId: string;
+  actionKind: 'polish' | 'price_step_down';
+  status: 'suggested' | 'approved' | 'executing' | 'executed' | 'dry_run' | 'rejected' | 'failed' | 'skipped';
+  beforePriceMinor?: number;
+  targetPriceMinor?: number;
+  hardFloorMinor?: number;
+  marketMedianMinor?: number;
+  reason: string;
+  errorCode?: string;
+  errorMessage?: string;
+  approvedAt?: string;
+  executedAt?: string;
+  createdAt: string;
+}
