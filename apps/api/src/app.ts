@@ -101,6 +101,9 @@ import { MemoryOpsDigestRepository, type OpsDigestRepository } from './ops-diges
 import { PostgresOpsDigestRepository } from './ops-digest-postgres.js';
 import { OpsDigestAndStockService } from './ops-digest-service.js';
 import { OpsDigestAndStockWorker } from './ops-digest-worker.js';
+import { MemoryOpsLedgerRepository, type OpsLedgerRepository } from './ops-ledger-repository.js';
+import { PostgresOpsLedgerRepository } from './ops-ledger-postgres.js';
+import { OpsProfitLedgerService } from './ops-ledger-service.js';
 
 export interface AppRuntime {
   config: AppConfig;
@@ -117,6 +120,8 @@ export interface AppRuntime {
   opsDigestRepository: OpsDigestRepository;
   opsDigest: OpsDigestAndStockService;
   opsDigestWorker: OpsDigestAndStockWorker;
+  opsLedgerRepository: OpsLedgerRepository;
+  opsLedger: OpsProfitLedgerService;
   accounts: AccountService;
   coupons: CouponService;
   orders: OrderService;
@@ -210,6 +215,22 @@ export function createApp(config: AppConfig = loadConfig(), options: CreateAppOp
   const opsDigest = new OpsDigestAndStockService(opsDigestRepository, opsRepository, store, marketRepository, notifications);
   const opsDigestWorker = new OpsDigestAndStockWorker(opsDigest, {
     onError: (error) => console.error(JSON.stringify({ component: 'ops-digest-worker', event: 'poll_failed', error: error instanceof Error ? error.message : String(error) })),
+  });
+  const opsLedgerRepository: OpsLedgerRepository = store instanceof PostgresStore ? new PostgresOpsLedgerRepository(store.pool) : new MemoryOpsLedgerRepository();
+  const opsLedger = new OpsProfitLedgerService(opsLedgerRepository, opsRepository, store);
+  opsDigest.setProfitProvider(async ({ adminId, accountIds, windowStart, windowEnd }) => {
+    const report = await opsLedger.getProfitSummary({ adminId, accountIds, from: windowStart, to: windowEnd });
+    if (report.totals.orderCount === 0) return undefined;
+    return {
+      netProfitMinor: report.totals.netProfitMinor,
+      grossRevenueMinor: report.totals.grossRevenueMinor,
+      totalCostMinor: report.totals.totalCostMinor,
+      platformFeeMinor: report.totals.platformFeeMinor,
+      shippingCostMinor: report.totals.shippingCostMinor,
+      refundMinor: report.totals.refundMinor,
+      missingCostOrderCount: report.totals.missingCostOrderCount,
+      marginPct: report.totals.marginPct,
+    };
   });
   let market!: MarketService;
   const accounts = new AccountService(store, async (input) => {
@@ -757,7 +778,7 @@ export function createApp(config: AppConfig = loadConfig(), options: CreateAppOp
 
   const server = createServer((request, response) => { void handleRequest(runtime, request, response); });
   const runtime: AppRuntime = {
-    config, store, auth, invites, apiKeys, notifications, notificationDispatchWorker, market, marketMonitorWorker, opsRepository, opsRiskPricing, opsDigestRepository, opsDigest, opsDigestWorker, accounts, coupons, orders, orderDelivery, products, productPublisher, productKnowledgeBase, productAutomation, productAutomationTrigger, productAutomationWorker, paymentEventWorker, productSync, credentials, apiKeyCredentials, openaiSettings, modelProviderRuntime, dashboard, messages, autoReply, autoReplyRepair, autoReplyAgentSettings, autoReplyActivity, redisRealtime, verificationRecoveryBridge, imOwnerServer, workspace, piSkills, workspaceCommands, workspaceRuntime, qrLogin, xianyu, xianyuItemDetail, objectStorage, xianyuIm,
+    config, store, auth, invites, apiKeys, notifications, notificationDispatchWorker, market, marketMonitorWorker, opsRepository, opsRiskPricing, opsDigestRepository, opsDigest, opsDigestWorker, opsLedgerRepository, opsLedger, accounts, coupons, orders, orderDelivery, products, productPublisher, productKnowledgeBase, productAutomation, productAutomationTrigger, productAutomationWorker, paymentEventWorker, productSync, credentials, apiKeyCredentials, openaiSettings, modelProviderRuntime, dashboard, messages, autoReply, autoReplyRepair, autoReplyAgentSettings, autoReplyActivity, redisRealtime, verificationRecoveryBridge, imOwnerServer, workspace, piSkills, workspaceCommands, workspaceRuntime, qrLogin, xianyu, xianyuItemDetail, objectStorage, xianyuIm,
     server, verification, verificationRealtime, verificationBrowser, passwordLogin, passwordRelogin,
     async listen() {
       await verification?.coordinator.start();
@@ -1002,7 +1023,7 @@ async function handleRequest(runtime: AppRuntime, request: IncomingMessage, resp
 }
 
 async function dispatch(runtime: AppRuntime, ctx: RequestContext, response: ServerResponse): Promise<{ statusCode: number; body: unknown } | undefined> {
-  const { auth, invites, apiKeys, notifications, market, opsRiskPricing, opsDigest, accounts, coupons, orders, products, productAutomation, productSync, credentials, apiKeyCredentials, dashboard, messages, workspace, piSkills, store, config, xianyuIm, modelProviderRuntime } = runtime;
+  const { auth, invites, apiKeys, notifications, market, opsRiskPricing, opsDigest, opsLedger, accounts, coupons, orders, products, productAutomation, productSync, credentials, apiKeyCredentials, dashboard, messages, workspace, piSkills, store, config, xianyuIm, modelProviderRuntime } = runtime;
   if (ctx.path === '/api/v1/openapi.json' && ctx.method === 'GET') {
     return { statusCode: 200, body: buildOpenApiSpec(config.publicWebUrl ?? '/') };
   }
@@ -1381,6 +1402,19 @@ async function dispatch(runtime: AppRuntime, ctx: RequestContext, response: Serv
       requestId: ctx.requestId,
       traceId: ctx.traceId,
     });
+    if (result.product?.id && result.deal?.priceMinor !== undefined) {
+      await opsLedger.upsertProductCostProfile({
+        adminId: authContext.admin.id,
+        productId: result.product.id,
+        purchaseCostMinor: result.deal.priceMinor,
+        quantityOnHand: 1,
+        acquiredAt: new Date().toISOString(),
+        sourceMarketDealId: result.deal.id,
+        sourceNote: '低价捡漏转商品草稿自动带入',
+        requestId: ctx.requestId,
+        traceId: ctx.traceId,
+      }).catch(() => undefined);
+    }
     return { statusCode: 201, body: success(ctx, result).body };
   }
   // ---- Operations Center: Buyer Risk & Product Pricing Policies (VS-5) ----
@@ -1592,6 +1626,136 @@ async function dispatch(runtime: AppRuntime, ctx: RequestContext, response: Serv
       traceId: ctx.traceId,
     });
     return { statusCode: 200, body: success(ctx, { rule }).body };
+  }
+  // ---- Operations Center: Profit Ledger & Inventory Aging (VS-7) ----
+  if (ctx.path === '/api/v1/ops/ledger/settings' && ctx.method === 'GET') {
+    return { statusCode: 200, body: success(ctx, { settings: await opsLedger.getSettings(authContext.admin.id) }).body };
+  }
+  if (ctx.path === '/api/v1/ops/ledger/settings' && ctx.method === 'PUT') {
+    const settings = await opsLedger.updateSettings({
+      adminId: authContext.admin.id,
+      platformFeeBps: ctx.body.platformFeeBps === undefined ? undefined : Number(ctx.body.platformFeeBps),
+      defaultPhysicalShippingMinor: ctx.body.defaultPhysicalShippingMinor === undefined ? undefined : Number(ctx.body.defaultPhysicalShippingMinor),
+      requestId: ctx.requestId,
+      traceId: ctx.traceId,
+    });
+    return { statusCode: 200, body: success(ctx, { settings }).body };
+  }
+  const productCostMatch = ctx.path.match(/^\/api\/v1\/products\/([^/]+)\/cost-profile$/);
+  if (productCostMatch && ctx.method === 'GET') {
+    const profile = await opsLedger.getProductCostProfile(authContext.admin.id, decodeURIComponent(productCostMatch[1]));
+    assertApiKeyAccountAllowed(authContext, profile.accountId);
+    return { statusCode: 200, body: success(ctx, { profile }).body };
+  }
+  if (productCostMatch && ctx.method === 'PUT') {
+    const productId = decodeURIComponent(productCostMatch[1]);
+    const existing = await store.getProduct(authContext.admin.id, productId);
+    if (existing) assertApiKeyAccountAllowed(authContext, existing.accountId);
+    const profile = await opsLedger.upsertProductCostProfile({
+      adminId: authContext.admin.id,
+      productId,
+      purchaseCostMinor: ctx.body.purchaseCostMinor === null ? null : ctx.body.purchaseCostMinor === undefined ? undefined : Number(ctx.body.purchaseCostMinor),
+      refurbishCostMinor: ctx.body.refurbishCostMinor === undefined ? undefined : Number(ctx.body.refurbishCostMinor),
+      defaultShippingCostMinor: ctx.body.defaultShippingCostMinor === null ? null : ctx.body.defaultShippingCostMinor === undefined ? undefined : Number(ctx.body.defaultShippingCostMinor),
+      quantityOnHand: ctx.body.quantityOnHand === undefined ? undefined : Number(ctx.body.quantityOnHand),
+      acquiredAt: ctx.body.acquiredAt === null ? null : optionalString(ctx.body.acquiredAt),
+      sourceNote: ctx.body.sourceNote === null ? null : optionalString(ctx.body.sourceNote),
+      requestId: ctx.requestId,
+      traceId: ctx.traceId,
+    });
+    return { statusCode: 200, body: success(ctx, { profile }).body };
+  }
+  const batchCostMatch = ctx.path.match(/^\/api\/v1\/coupons\/batches\/([^/]+)\/cost$/);
+  if (batchCostMatch && ctx.method === 'GET') {
+    const cost = await opsLedger.getCouponBatchCost(authContext.admin.id, decodeURIComponent(batchCostMatch[1]));
+    assertApiKeyAccountAllowed(authContext, cost.accountId);
+    return { statusCode: 200, body: success(ctx, { cost }).body };
+  }
+  if (batchCostMatch && ctx.method === 'PUT') {
+    const batchId = decodeURIComponent(batchCostMatch[1]);
+    const existing = await store.getCouponBatch(authContext.admin.id, batchId);
+    if (existing) assertApiKeyAccountAllowed(authContext, existing.accountId);
+    const cost = await opsLedger.upsertCouponBatchCost({
+      adminId: authContext.admin.id,
+      batchId,
+      unitCostMinor: Number(ctx.body.unitCostMinor ?? 0),
+      supplierNote: ctx.body.supplierNote === null ? null : optionalString(ctx.body.supplierNote),
+      requestId: ctx.requestId,
+      traceId: ctx.traceId,
+    });
+    return { statusCode: 200, body: success(ctx, { cost }).body };
+  }
+  if (ctx.path === '/api/v1/ops/ledger/recompute' && ctx.method === 'POST') {
+    const accountId = optionalString(ctx.body.accountId);
+    if (accountId) assertApiKeyAccountAllowed(authContext, accountId);
+    const result = await opsLedger.recomputeOrders(authContext.admin.id, {
+      accountId,
+      forceOverride: ctx.body.forceOverride === true,
+    });
+    return { statusCode: 200, body: success(ctx, result).body };
+  }
+  if (ctx.path === '/api/v1/ops/ledger/orders' && ctx.method === 'GET') {
+    const accountId = optionalString(ctx.query.accountId);
+    if (accountId) assertApiKeyAccountAllowed(authContext, accountId);
+    const limit = ctx.query.limit === undefined ? undefined : Number(ctx.query.limit);
+    const items = await opsLedger.listOrderLedger(authContext.admin.id, {
+      accountId,
+      goodsKind: optionalString(ctx.query.goodsKind),
+      from: optionalString(ctx.query.from),
+      to: optionalString(ctx.query.to),
+      limit: Number.isFinite(limit) ? limit : undefined,
+    });
+    return { statusCode: 200, body: success(ctx, { items }).body };
+  }
+  const orderLedgerPatchMatch = ctx.path.match(/^\/api\/v1\/ops\/ledger\/orders\/([^/]+)$/);
+  if (orderLedgerPatchMatch && ctx.method === 'PATCH') {
+    const entry = await opsLedger.patchOrderLedger({
+      adminId: authContext.admin.id,
+      orderId: decodeURIComponent(orderLedgerPatchMatch[1]),
+      goodsKind: optionalString(ctx.body.goodsKind),
+      refundMinor: ctx.body.refundMinor === undefined ? undefined : Number(ctx.body.refundMinor),
+      itemCostMinor: ctx.body.itemCostMinor === undefined ? undefined : Number(ctx.body.itemCostMinor),
+      shippingCostMinor: ctx.body.shippingCostMinor === undefined ? undefined : Number(ctx.body.shippingCostMinor),
+      extraCostMinor: ctx.body.extraCostMinor === undefined ? undefined : Number(ctx.body.extraCostMinor),
+      platformFeeMinor: ctx.body.platformFeeMinor === undefined ? undefined : Number(ctx.body.platformFeeMinor),
+      note: ctx.body.note === null ? null : optionalString(ctx.body.note),
+      requestId: ctx.requestId,
+      traceId: ctx.traceId,
+    });
+    return { statusCode: 200, body: success(ctx, { entry }).body };
+  }
+  if (ctx.path === '/api/v1/ops/ledger/summary' && ctx.method === 'GET') {
+    const accountId = optionalString(ctx.query.accountId);
+    if (accountId) assertApiKeyAccountAllowed(authContext, accountId);
+    const summary = await opsLedger.getProfitSummary({
+      adminId: authContext.admin.id,
+      accountId,
+      goodsKind: optionalString(ctx.query.goodsKind),
+      from: optionalString(ctx.query.from),
+      to: optionalString(ctx.query.to),
+    });
+    return { statusCode: 200, body: success(ctx, { summary }).body };
+  }
+  if (ctx.path === '/api/v1/ops/ledger/inventory-aging' && ctx.method === 'GET') {
+    const accountId = optionalString(ctx.query.accountId);
+    if (accountId) assertApiKeyAccountAllowed(authContext, accountId);
+    const aging = await opsLedger.getInventoryAging(authContext.admin.id, accountId);
+    return { statusCode: 200, body: success(ctx, { aging }).body };
+  }
+  if (ctx.path === '/api/v1/ops/ledger/export.csv' && ctx.method === 'GET') {
+    const accountId = optionalString(ctx.query.accountId);
+    if (accountId) assertApiKeyAccountAllowed(authContext, accountId);
+    const csv = await opsLedger.exportCsv(authContext.admin.id, {
+      accountId,
+      goodsKind: optionalString(ctx.query.goodsKind),
+      from: optionalString(ctx.query.from),
+      to: optionalString(ctx.query.to),
+    });
+    response.statusCode = 200;
+    response.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    response.setHeader('Content-Disposition', 'attachment; filename="fishagent-profit-ledger.csv"');
+    response.end(csv);
+    return undefined;
   }
   if (ctx.path === '/api/v1/verification-sessions' || ctx.path.startsWith('/api/v1/verification-sessions/')) {
     if (!runtime.verification || !runtime.verificationRealtime) throw new ServiceError(503, 'VERIFICATION_DISABLED', '远程验证未启用');

@@ -38,6 +38,28 @@ describe('Ops feature (VS-5 Buyer Risk & Product Pricing Policy)', () => {
       listStockAlerts: vi.fn().mockResolvedValue({ items: [] }),
       checkStockAlerts: vi.fn(),
       saveCouponStockAlertRule: vi.fn(),
+      getLedgerSettings: vi.fn().mockResolvedValue({ settings: { adminId: 'adm-1', platformFeeBps: 60, defaultPhysicalShippingMinor: 1200, updatedAt: '' } }),
+      updateLedgerSettings: vi.fn(),
+      getProfitSummary: vi.fn().mockResolvedValue({
+        summary: {
+          totals: { orderCount: 0, grossRevenueMinor: 0, refundMinor: 0, effectiveRevenueMinor: 0, itemCostMinor: 0, shippingCostMinor: 0, extraCostMinor: 0, platformFeeMinor: 0, totalCostMinor: 0, netProfitMinor: 0, missingCostOrderCount: 0 },
+          byGoodsKind: {
+            physical: { orderCount: 0, grossRevenueMinor: 0, refundMinor: 0, effectiveRevenueMinor: 0, itemCostMinor: 0, shippingCostMinor: 0, extraCostMinor: 0, platformFeeMinor: 0, totalCostMinor: 0, netProfitMinor: 0, missingCostOrderCount: 0 },
+            virtual: { orderCount: 0, grossRevenueMinor: 0, refundMinor: 0, effectiveRevenueMinor: 0, itemCostMinor: 0, shippingCostMinor: 0, extraCostMinor: 0, platformFeeMinor: 0, totalCostMinor: 0, netProfitMinor: 0, missingCostOrderCount: 0 },
+          },
+          byAccount: [],
+        },
+      }),
+      listOrderLedger: vi.fn().mockResolvedValue({ items: [] }),
+      patchOrderLedger: vi.fn(),
+      getInventoryAging: vi.fn().mockResolvedValue({
+        aging: {
+          physical: { skuCount: 0, totalUnits: 0, totalCapitalMinor: 0, averageAgeDays: 0, buckets: { d0_7: 0, d8_14: 0, d15_30: 0, d30_plus: 0 }, items: [] },
+          virtual: { batchCount: 0, totalAvailableCards: 0, totalCapitalMinor: 0, items: [] },
+        },
+      }),
+      saveProductCostProfile: vi.fn(),
+      saveCouponBatchCost: vi.fn(),
     };
     const productsApi = {
       list: vi.fn().mockResolvedValue({ items: [], total: 0, page: 1, pageSize: 100, totalPages: 1 }),
@@ -52,10 +74,11 @@ describe('Ops feature (VS-5 Buyer Risk & Product Pricing Policy)', () => {
     );
 
     expect(html).toContain('经营中心');
+    expect(html).toContain('利润账本与库龄');
     expect(html).toContain('买家风控名单');
     expect(html).toContain('商品类型与议价底线');
     expect(html).toContain('经营日报与库存告警');
-    expect(html).toContain('阻断卡密/订单自动发货');
+    expect(html).toContain('真实利润总览');
   });
 
   it('calls exact REST endpoints in createOpsApi adapter', async () => {

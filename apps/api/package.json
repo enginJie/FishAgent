@@ -96,7 +96,7 @@
     "test:market": "node --import tsx --test scripts/market-intelligence.test.ts scripts/market-inquire-and-proxy.test.ts",
     "test:market:vs4": "node --import tsx --test scripts/market-inquire-and-proxy.test.ts",
     "test:market:postgres": "node --import tsx --test scripts/market-intelligence-postgres.test.ts",
-    "test:ops": "node --import tsx --test scripts/ops-buyer-risk-and-pricing.test.ts scripts/ops-digest-and-stock.test.ts",
+    "test:ops": "node --import tsx --test scripts/ops-buyer-risk-and-pricing.test.ts scripts/ops-digest-and-stock.test.ts scripts/ops-profit-ledger.test.ts",
     "test:ops:postgres": "node --import tsx --test scripts/ops-postgres.test.ts"
   },
   "dependencies": {

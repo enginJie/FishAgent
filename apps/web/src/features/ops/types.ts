@@ -129,3 +129,93 @@ export interface DigestRunVM {
   deliveryCount: number;
   createdAt: string;
 }
+
+export interface LedgerSettingsVM {
+  adminId: string;
+  platformFeeBps: number;
+  defaultPhysicalShippingMinor: number;
+  updatedAt: string;
+}
+
+export interface OrderLedgerEntryVM {
+  orderId: string;
+  accountId: string;
+  orderNo: string;
+  goodsKind: GoodsKindVM;
+  grossRevenueMinor: number;
+  refundMinor: number;
+  itemCostMinor: number;
+  shippingCostMinor: number;
+  extraCostMinor: number;
+  platformFeeMinor: number;
+  netProfitMinor: number;
+  costConfidence: 'exact' | 'estimated' | 'missing';
+  manualOverride: boolean;
+  note?: string;
+  orderCreatedAt: string;
+  updatedAt: string;
+}
+
+export interface ProfitBreakdownTotalsVM {
+  orderCount: number;
+  grossRevenueMinor: number;
+  refundMinor: number;
+  effectiveRevenueMinor: number;
+  itemCostMinor: number;
+  shippingCostMinor: number;
+  extraCostMinor: number;
+  platformFeeMinor: number;
+  totalCostMinor: number;
+  netProfitMinor: number;
+  missingCostOrderCount: number;
+  marginPct?: number;
+  roiPct?: number;
+}
+
+export interface ProfitSummaryVM {
+  from?: string;
+  to?: string;
+  totals: ProfitBreakdownTotalsVM;
+  byGoodsKind: {
+    physical: ProfitBreakdownTotalsVM;
+    virtual: ProfitBreakdownTotalsVM;
+  };
+  byAccount: Array<ProfitBreakdownTotalsVM & { accountId: string; accountName: string }>;
+}
+
+export interface InventoryAgingVM {
+  physical: {
+    skuCount: number;
+    totalUnits: number;
+    totalCapitalMinor: number;
+    averageAgeDays: number;
+    buckets: { d0_7: number; d8_14: number; d15_30: number; d30_plus: number };
+    items: Array<{
+      productId: string;
+      accountId: string;
+      accountName: string;
+      title: string;
+      listPriceMinor?: number;
+      unitCostMinor?: number;
+      quantityOnHand: number;
+      capitalMinor: number;
+      ageDays: number;
+      sourceNote?: string;
+    }>;
+  };
+  virtual: {
+    batchCount: number;
+    totalAvailableCards: number;
+    totalCapitalMinor: number;
+    items: Array<{
+      batchId: string;
+      accountId: string;
+      accountName: string;
+      label: string;
+      availableCount: number;
+      unitCostMinor: number;
+      capitalMinor: number;
+      supplierNote?: string;
+    }>;
+  };
+}

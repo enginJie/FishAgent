@@ -6,8 +6,12 @@ import type {
   DigestRunVM,
   DigestScheduleVM,
   GoodsKindVM,
+  InventoryAgingVM,
+  LedgerSettingsVM,
   OpsBusinessSummaryVM,
+  OrderLedgerEntryVM,
   ProductPricingPolicyVM,
+  ProfitSummaryVM,
 } from './types';
 
 interface Transport {
@@ -98,6 +102,14 @@ export interface OpsApi {
   listStockAlerts(accountId?: string): Promise<{ items: CouponStockStatusVM[] }>;
   checkStockAlerts(accountId?: string): Promise<{ checked: number; alerted: number; lowStockBatches: CouponStockStatusVM[] }>;
   saveCouponStockAlertRule(batchId: string, input: { enabled?: boolean; lowStockThreshold?: number; lowDaysThreshold?: number; cooldownHours?: number }): Promise<{ rule: unknown }>;
+  getLedgerSettings(): Promise<{ settings: LedgerSettingsVM }>;
+  updateLedgerSettings(input: { platformFeeBps?: number; defaultPhysicalShippingMinor?: number }): Promise<{ settings: LedgerSettingsVM }>;
+  getProfitSummary(filter?: { accountId?: string; goodsKind?: GoodsKindVM; from?: string; to?: string }): Promise<{ summary: ProfitSummaryVM }>;
+  listOrderLedger(filter?: { accountId?: string; goodsKind?: GoodsKindVM; from?: string; to?: string; limit?: number }): Promise<{ items: OrderLedgerEntryVM[] }>;
+  patchOrderLedger(orderId: string, patch: { goodsKind?: GoodsKindVM; refundMinor?: number; itemCostMinor?: number; shippingCostMinor?: number; extraCostMinor?: number; platformFeeMinor?: number; note?: string | null }): Promise<{ entry: OrderLedgerEntryVM }>;
+  getInventoryAging(accountId?: string): Promise<{ aging: InventoryAgingVM }>;
+  saveProductCostProfile(productId: string, input: { purchaseCostMinor?: number | null; refurbishCostMinor?: number; defaultShippingCostMinor?: number | null; quantityOnHand?: number; sourceNote?: string | null }): Promise<{ profile: unknown }>;
+  saveCouponBatchCost(batchId: string, input: { unitCostMinor: number; supplierNote?: string | null }): Promise<{ cost: unknown }>;
 }
 
 export function createOpsApi(transport: Transport): OpsApi {
@@ -152,6 +164,30 @@ export function createOpsApi(transport: Transport): OpsApi {
     },
     async saveCouponStockAlertRule(batchId, input) {
       return unwrap(await transport.put(`/api/v1/coupons/batches/${encodeURIComponent(batchId)}/stock-alert`, input));
+    },
+    async getLedgerSettings() {
+      return unwrap(await transport.get('/api/v1/ops/ledger/settings'));
+    },
+    async updateLedgerSettings(input) {
+      return unwrap(await transport.put('/api/v1/ops/ledger/settings', input));
+    },
+    async getProfitSummary(filter = {}) {
+      return unwrap(await transport.get(`/api/v1/ops/ledger/summary${qs(filter)}`));
+    },
+    async listOrderLedger(filter = {}) {
+      return unwrap(await transport.get(`/api/v1/ops/ledger/orders${qs(filter)}`));
+    },
+    async patchOrderLedger(orderId, patch) {
+      return unwrap(await transport.patch(`/api/v1/ops/ledger/orders/${encodeURIComponent(orderId)}`, patch));
+    },
+    async getInventoryAging(accountId) {
+      return unwrap(await transport.get(`/api/v1/ops/ledger/inventory-aging${qs({ accountId })}`));
+    },
+    async saveProductCostProfile(productId, input) {
+      return unwrap(await transport.put(`/api/v1/products/${encodeURIComponent(productId)}/cost-profile`, input));
+    },
+    async saveCouponBatchCost(batchId, input) {
+      return unwrap(await transport.put(`/api/v1/coupons/batches/${encodeURIComponent(batchId)}/cost`, input));
     },
   };
 }

@@ -50,6 +50,9 @@ export interface FishAgentMcpBackend {
   opsGetBusinessSummary(input: { accountIds?: string[]; windowHours?: number; staleDaysThreshold?: number; lowStockThreshold?: number }): Promise<unknown>;
   opsSendDigestNow(input: { scheduleId?: string; windowHours?: number }): Promise<unknown>;
   opsCheckCouponStock(input: { accountId?: string }): Promise<unknown>;
+  opsGetProfitSummary(input: { accountId?: string; goodsKind?: 'physical' | 'virtual'; from?: string; to?: string }): Promise<unknown>;
+  opsGetInventoryAging(input: { accountId?: string }): Promise<unknown>;
+  opsUpdateOrderCost(input: { orderId: string; goodsKind?: 'physical' | 'virtual'; refundYuan?: number; itemCostYuan?: number; shippingCostYuan?: number; extraCostYuan?: number; platformFeeYuan?: number; note?: string | null }): Promise<unknown>;
   authorize(meta: McpToolCallMeta): Promise<void>;
   audit?(meta: McpToolCallMeta, args: Record<string, unknown>, ok: boolean, errorCode?: string): Promise<void>;
 }
@@ -657,6 +660,60 @@ export function registerFishAgentMcpTools(server: McpServer, backend: FishAgentM
     },
     async (args) => runTool(backend, { toolName: 'ops_check_coupon_stock', requiredScope: 'ops:read' }, args, () => backend.opsCheckCouponStock(args)),
   );
+
+  // ---- Operations Center: Profit Ledger & Inventory Aging (VS-7) ----
+  server.registerTool(
+    'ops_get_profit_summary',
+    {
+      title: '查询实物/虚拟真实利润汇总报表',
+      description: '返回指定时间段的真实净利润、净利率、ROI、平台服务费（默认 0.6%）、运费、退款及实物/虚拟分拆明细。',
+      inputSchema: {
+        accountId: z.string().uuid().optional(),
+        goodsKind: z.enum(['physical', 'virtual']).optional(),
+        from: z.string().optional().describe('起始 ISO 时间'),
+        to: z.string().optional().describe('截止 ISO 时间'),
+      },
+    },
+    async (args) => runTool(backend, { toolName: 'ops_get_profit_summary', requiredScope: 'ops:read' }, args, () => backend.opsGetProfitSummary(args)),
+  );
+
+  server.registerTool(
+    'ops_get_inventory_aging',
+    {
+      title: '查询实物压货库龄与虚拟卡密库存资金占用',
+      description: '统计在售实物占用资金总额、平均在库天数、分档库龄（0-7d/8-14d/15-30d/30d+）及虚拟卡密库存成本总额。',
+      inputSchema: {
+        accountId: z.string().uuid().optional(),
+      },
+    },
+    async (args) => runTool(backend, { toolName: 'ops_get_inventory_aging', requiredScope: 'ops:read' }, args, () => backend.opsGetInventoryAging(args)),
+  );
+
+  server.registerTool(
+    'ops_update_order_cost',
+    {
+      title: '修正单笔订单采购/运费/退款成本并重算净利（需确认）',
+      description: '手工修正单笔订单的采购成本、运费、其他成本、退款或平台服务费（单位：元），立即重算真实净利润。必须传 confirmed=true。',
+      inputSchema: {
+        orderId: z.string().uuid(),
+        goodsKind: z.enum(['physical', 'virtual']).optional(),
+        refundYuan: z.number().min(0).optional(),
+        itemCostYuan: z.number().min(0).optional(),
+        shippingCostYuan: z.number().min(0).optional(),
+        extraCostYuan: z.number().min(0).optional(),
+        platformFeeYuan: z.number().min(0).optional(),
+        note: z.string().max(500).nullable().optional(),
+        confirmed: z.boolean().describe('必须显式为 true，确认修改订单成本台账'),
+      },
+    },
+    async (args) => runTool(backend, { toolName: 'ops_update_order_cost', requiredScope: 'ops:write' }, args, async () => {
+      if (args.confirmed !== true) {
+        throw new ServiceError(409, 'CONFIRMATION_REQUIRED', '修改订单利润账本成本必须先向用户确认并传入 confirmed=true');
+      }
+      const { confirmed: _confirmed, ...rest } = args;
+      return backend.opsUpdateOrderCost(rest);
+    }),
+  );
 }
 
 /**
@@ -1097,6 +1154,33 @@ export function createDirectMcpBackend(runtime: AppRuntime, authContext: AuthCon
       });
       return { items };
     },
+
+    async opsGetProfitSummary(input) {
+      if (input.accountId) assertApiKeyAccountAllowed(authContext, input.accountId);
+      return { summary: await runtime.opsLedger.getProfitSummary({ adminId, ...input }) };
+    },
+
+    async opsGetInventoryAging(input) {
+      if (input.accountId) assertApiKeyAccountAllowed(authContext, input.accountId);
+      return { aging: await runtime.opsLedger.getInventoryAging(adminId, input.accountId) };
+    },
+
+    async opsUpdateOrderCost(input) {
+      const entry = await runtime.opsLedger.patchOrderLedger({
+        adminId,
+        orderId: input.orderId,
+        goodsKind: input.goodsKind,
+        refundMinor: input.refundYuan === undefined ? undefined : Math.round(input.refundYuan * 100),
+        itemCostMinor: input.itemCostYuan === undefined ? undefined : Math.round(input.itemCostYuan * 100),
+        shippingCostMinor: input.shippingCostYuan === undefined ? undefined : Math.round(input.shippingCostYuan * 100),
+        extraCostMinor: input.extraCostYuan === undefined ? undefined : Math.round(input.extraCostYuan * 100),
+        platformFeeMinor: input.platformFeeYuan === undefined ? undefined : Math.round(input.platformFeeYuan * 100),
+        note: input.note,
+        requestId,
+        traceId,
+      });
+      return { entry };
+    },
   };
 }
 
@@ -1261,5 +1345,16 @@ export function createHttpProxyMcpBackend(options: {
       ? apiCall('POST', `/api/v1/ops/digests/schedules/${encodeURIComponent(input.scheduleId)}/send-now`, {})
       : apiCall('POST', '/api/v1/ops/digests/send-now', { windowHours: input.windowHours }),
     opsCheckCouponStock: (input) => apiCall('GET', `/api/v1/ops/stock-alerts${qs(input)}`),
+    opsGetProfitSummary: (input) => apiCall('GET', `/api/v1/ops/ledger/summary${qs(input)}`),
+    opsGetInventoryAging: (input) => apiCall('GET', `/api/v1/ops/ledger/inventory-aging${qs(input)}`),
+    opsUpdateOrderCost: (input) => apiCall('PATCH', `/api/v1/ops/ledger/orders/${encodeURIComponent(input.orderId)}`, {
+      goodsKind: input.goodsKind,
+      refundMinor: input.refundYuan === undefined ? undefined : Math.round(input.refundYuan * 100),
+      itemCostMinor: input.itemCostYuan === undefined ? undefined : Math.round(input.itemCostYuan * 100),
+      shippingCostMinor: input.shippingCostYuan === undefined ? undefined : Math.round(input.shippingCostYuan * 100),
+      extraCostMinor: input.extraCostYuan === undefined ? undefined : Math.round(input.extraCostYuan * 100),
+      platformFeeMinor: input.platformFeeYuan === undefined ? undefined : Math.round(input.platformFeeYuan * 100),
+      note: input.note,
+    }),
   };
 }

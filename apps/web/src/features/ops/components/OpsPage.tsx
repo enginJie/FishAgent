@@ -4,25 +4,35 @@ import type { OpsApi } from '../api';
 import { BuyerRiskPanel } from './BuyerRiskPanel';
 import { DigestAndStockPanel } from './DigestAndStockPanel';
 import { ProductPricingPanel } from './ProductPricingPanel';
+import { ProfitLedgerPanel } from './ProfitLedgerPanel';
 import '../ops.css';
 
-type OpsTabKey = 'buyerRisk' | 'pricing' | 'digest';
+type OpsTabKey = 'ledger' | 'buyerRisk' | 'pricing' | 'digest';
 
 export function OpsPage({ opsApi, productsApi }: { opsApi: OpsApi; productsApi: ProductsApi }) {
-  const [tab, setTab] = useState<OpsTabKey>('buyerRisk');
+  const [tab, setTab] = useState<OpsTabKey>('ledger');
 
   return (
     <section className="page-stack ops-page" data-ops-page>
       <div className="ops-header">
         <div>
-          <h1>经营中心 · 实物与虚拟混合风控、底价与微信日报</h1>
+          <h1>经营中心 · 利润账本、风控底价与微信日报</h1>
           <p className="ops-header-sub">
-            保护虚拟卡密不被黑名单骗发、守住实物二手砍价底价红线，并每日自动推送微信经营简报与卡密低库存预警。
+            实物与虚拟统一算清真实净利润与压货库龄，守住虚拟卡密黑名单拦截与实物砍价底线，每日自动推送微信简报。
           </p>
         </div>
       </div>
 
       <div className="ops-tabs" role="tablist" aria-label="经营中心分类">
+        <button
+          type="button"
+          role="tab"
+          aria-selected={tab === 'ledger'}
+          className={`ops-tab ${tab === 'ledger' ? 'active' : ''}`}
+          onClick={() => setTab('ledger')}
+        >
+          利润账本与库龄
+        </button>
         <button
           type="button"
           role="tab"
@@ -52,7 +62,9 @@ export function OpsPage({ opsApi, productsApi }: { opsApi: OpsApi; productsApi: 
         </button>
       </div>
 
-      {tab === 'buyerRisk' ? (
+      {tab === 'ledger' ? (
+        <ProfitLedgerPanel api={opsApi} />
+      ) : tab === 'buyerRisk' ? (
         <BuyerRiskPanel api={opsApi} />
       ) : tab === 'pricing' ? (
         <ProductPricingPanel opsApi={opsApi} productsApi={productsApi} />

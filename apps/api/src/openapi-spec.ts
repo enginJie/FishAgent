@@ -205,6 +205,33 @@ export function buildOpenApiSpec(serverUrl = '/'): Record<string, unknown> {
         get: { summary: '查看指定卡密批次的低库存告警阈值配置', 'x-required-scope': 'coupons:read', responses: { '200': { description: 'Alert rule' } } },
         put: { summary: '配置指定卡密批次的低库存张数、可售天数与冷却时间', 'x-required-scope': 'coupons:write', responses: { '200': { description: 'Alert rule saved' } } },
       },
+      '/api/v1/ops/ledger/settings': {
+        get: { summary: '读取账本默认服务费率（bps）与实物参考运费', 'x-required-scope': 'ops:read', responses: { '200': { description: 'Ledger settings' } } },
+        put: { summary: '更新账本默认服务费率与实物参考运费', 'x-required-scope': 'ops:write', responses: { '200': { description: 'Settings updated' } } },
+      },
+      '/api/v1/products/{productId}/cost-profile': {
+        get: { summary: '查询商品采购成本、维修配件费与在库数量', 'x-required-scope': 'products:read', responses: { '200': { description: 'Product cost profile' } } },
+        put: { summary: '登记或更新商品采购成本、配件费、参考运费与入库时间', 'x-required-scope': 'products:write', responses: { '200': { description: 'Cost profile updated' } } },
+      },
+      '/api/v1/coupons/batches/{batchId}/cost': {
+        get: { summary: '查询虚拟卡密批次单张采购成本', 'x-required-scope': 'coupons:read', responses: { '200': { description: 'Coupon batch cost' } } },
+        put: { summary: '设置虚拟卡密批次单张采购成本', 'x-required-scope': 'coupons:write', responses: { '200': { description: 'Batch cost updated' } } },
+      },
+      '/api/v1/ops/ledger/summary': {
+        get: { summary: '获取实物/虚拟分拆真实利润汇总与 ROI', 'x-required-scope': 'ops:read', responses: { '200': { description: 'Profit summary' } } },
+      },
+      '/api/v1/ops/ledger/orders': {
+        get: { summary: '查询订单级利润台账明细', 'x-required-scope': 'ops:read', responses: { '200': { description: 'Order ledger entries' } } },
+      },
+      '/api/v1/ops/ledger/orders/{orderId}': {
+        patch: { summary: '手工修正单笔订单采购/运费/退款成本并重算净利', 'x-required-scope': 'ops:write', responses: { '200': { description: 'Updated entry' } } },
+      },
+      '/api/v1/ops/ledger/inventory-aging': {
+        get: { summary: '查询实物压货库龄与虚拟卡密库存资金占用', 'x-required-scope': 'ops:read', responses: { '200': { description: 'Inventory aging report' } } },
+      },
+      '/api/v1/ops/ledger/export.csv': {
+        get: { summary: '导出 UTF-8 BOM 利润台账 CSV 文件', 'x-required-scope': 'ops:read', responses: { '200': { description: 'CSV file' } } },
+      },
     },
   };
 }
