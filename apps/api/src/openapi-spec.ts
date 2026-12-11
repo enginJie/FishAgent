@@ -173,6 +173,18 @@ export function buildOpenApiSpec(serverUrl = '/'): Record<string, unknown> {
       '/api/v1/market/deals/{dealId}/convert-to-product-draft': {
         post: { summary: '结合 7d/30d 历史行情定价参考将捡漏商品一键转为卖家端商品草稿', 'x-required-scope': 'market:write', responses: { '201': { description: 'Product draft created' } } },
       },
+      '/api/v1/ops/buyer-risk': {
+        get: { summary: '查询买家风控灰黑名单与拦截命中统计', 'x-required-scope': 'ops:read', responses: { '200': { description: 'Buyer risk entries' } } },
+        post: { summary: '新增或更新买家黑/灰/VIP 风控名单', 'x-required-scope': 'ops:write', responses: { '201': { description: 'Buyer risk entry saved' } } },
+      },
+      '/api/v1/ops/buyer-risk/{entryId}': {
+        patch: { summary: '更新买家风控名单记录', 'x-required-scope': 'ops:write', responses: { '200': { description: 'Updated' } } },
+        delete: { summary: '移除买家风控名单记录', 'x-required-scope': 'ops:write', responses: { '200': { description: 'Deleted' } } },
+      },
+      '/api/v1/products/{productId}/pricing-policy': {
+        get: { summary: '获取商品实物/虚拟属性与结构化议价底线', 'x-required-scope': 'products:read', responses: { '200': { description: 'Pricing policy' } } },
+        put: { summary: '配置商品实物/虚拟属性、首轮可让价、绝对底价红线与库龄放宽规则', 'x-required-scope': 'products:write', responses: { '200': { description: 'Pricing policy updated' } } },
+      },
     },
   };
 }

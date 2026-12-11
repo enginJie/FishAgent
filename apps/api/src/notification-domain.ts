@@ -7,6 +7,8 @@ export const NOTIFICATION_EVENT_TYPES = [
   'market.price_drop',
   'account.risk',
   'auto_reply.handoff',
+  'auto_reply.price_floor_blocked',
+  'buyer.risk_blocked',
   'delivery.failed',
   'system.test',
 ] as const;

@@ -42,6 +42,11 @@ export interface FishAgentMcpBackend {
   marketListDeals(input: { ruleId?: string; aiStatus?: string; limit?: number; since?: string }): Promise<unknown>;
   marketEvaluateItem(input: { externalItemId: string; accountId: string; customCriteria?: string }): Promise<unknown>;
   marketInquireDeal(input: { dealId: string; accountId?: string; message?: string }): Promise<unknown>;
+  opsListBuyerRisk(input: { accountId?: string; riskLevel?: string; q?: string; limit?: number }): Promise<unknown>;
+  opsUpsertBuyerRisk(input: { accountId?: string; buyerRef: string; buyerNickname?: string; riskLevel: 'blacklist' | 'greylist' | 'vip'; blockAutoDelivery?: boolean; forceHandoff?: boolean; reason: string; tags?: string[] }): Promise<unknown>;
+  opsDeleteBuyerRisk(input: { entryId: string }): Promise<unknown>;
+  opsGetProductPricing(input: { productId: string }): Promise<unknown>;
+  opsSetProductPricing(input: { productId: string; goodsKind?: 'physical' | 'virtual'; firstOfferFloorYuan?: number | null; hardFloorYuan?: number | null; freeShippingFloorYuan?: number | null; agingRelaxEnabled?: boolean; agingDaysThreshold?: number; agingExtraDiscountYuan?: number; linkedMarketRuleId?: string | null; negotiationNotes?: string | null }): Promise<unknown>;
   authorize(meta: McpToolCallMeta): Promise<void>;
   audit?(meta: McpToolCallMeta, args: Record<string, unknown>, ok: boolean, errorCode?: string): Promise<void>;
 }
@@ -502,6 +507,106 @@ export function registerFishAgentMcpTools(server: McpServer, backend: FishAgentM
       return backend.marketInquireDeal({ dealId: args.dealId, accountId: args.accountId, message: args.message });
     }),
   );
+
+  // ---- Operations Center: Buyer Risk & Product Pricing Policies (VS-5) ----
+  server.registerTool(
+    'ops_list_buyer_risk',
+    {
+      title: '查询买家风控灰黑名单',
+      description: '查看已登记的买家黑名单、灰名单与 VIP 白名单，含拦截命中次数与风控原因。',
+      inputSchema: {
+        accountId: z.string().uuid().optional(),
+        riskLevel: z.enum(['blacklist', 'greylist', 'vip']).optional(),
+        q: z.string().max(100).optional(),
+        limit: z.number().int().min(1).max(200).optional(),
+      },
+    },
+    async (args) => runTool(backend, { toolName: 'ops_list_buyer_risk', requiredScope: 'ops:read' }, args, () => backend.opsListBuyerRisk(args)),
+  );
+
+  server.registerTool(
+    'ops_upsert_buyer_risk',
+    {
+      title: '新增或更新买家风控名单（需确认）',
+      description: '将指定闲鱼买家 ID 加入黑名单/灰名单/VIP。黑名单将硬阻断虚拟卡密自动发货并强制 AI 客服转人工。必须传 confirmed=true。',
+      inputSchema: {
+        accountId: z.string().uuid().optional().describe('可选：仅对单个账号生效，留空表示全局生效'),
+        buyerRef: z.string().min(1).max(120).describe('闲鱼买家精确 ID（可自动剥离 @goofish）'),
+        buyerNickname: z.string().max(120).optional(),
+        riskLevel: z.enum(['blacklist', 'greylist', 'vip']),
+        blockAutoDelivery: z.boolean().optional(),
+        forceHandoff: z.boolean().optional(),
+        reason: z.string().min(1).max(500),
+        tags: z.array(z.string().max(32)).max(10).optional(),
+        confirmed: z.boolean().describe('必须显式为 true，确认写入风控名单'),
+      },
+    },
+    async (args) => runTool(backend, { toolName: 'ops_upsert_buyer_risk', requiredScope: 'ops:write' }, args, async () => {
+      if (args.confirmed !== true) {
+        throw new ServiceError(409, 'CONFIRMATION_REQUIRED', '修改买家风控名单会影响自动发货与客服拦截，必须先向用户确认并传入 confirmed=true');
+      }
+      const { confirmed: _confirmed, ...rest } = args;
+      return backend.opsUpsertBuyerRisk(rest);
+    }),
+  );
+
+  server.registerTool(
+    'ops_delete_buyer_risk',
+    {
+      title: '移除买家风控名单记录（需确认）',
+      description: '从买家风控名单中删除指定记录，恢复正常自动发货与 AI 客服。必须传 confirmed=true。',
+      inputSchema: {
+        entryId: z.string().uuid(),
+        confirmed: z.boolean().describe('必须显式为 true，确认移除风控记录'),
+      },
+    },
+    async (args) => runTool(backend, { toolName: 'ops_delete_buyer_risk', requiredScope: 'ops:write' }, args, async () => {
+      if (args.confirmed !== true) {
+        throw new ServiceError(409, 'CONFIRMATION_REQUIRED', '移除买家风控记录必须先向用户确认并传入 confirmed=true');
+      }
+      return backend.opsDeleteBuyerRisk({ entryId: args.entryId });
+    }),
+  );
+
+  server.registerTool(
+    'ops_get_product_pricing',
+    {
+      title: '查询商品议价底线与类型策略',
+      description: '查看指定商品的实物/虚拟属性、挂牌价、首轮可让价、绝对底价红线、库龄放宽状态与关联行情中位价。',
+      inputSchema: {
+        productId: z.string().uuid(),
+      },
+    },
+    async (args) => runTool(backend, { toolName: 'ops_get_product_pricing', requiredScope: 'products:read' }, args, () => backend.opsGetProductPricing(args)),
+  );
+
+  server.registerTool(
+    'ops_set_product_pricing',
+    {
+      title: '设置商品类型与议价底线（需确认）',
+      description: '配置商品为实物或虚拟，设置首轮可让价、绝对底价红线（单位：元）、包邮门槛与库龄放宽规则。AI 客服将严守底价红线。必须传 confirmed=true。',
+      inputSchema: {
+        productId: z.string().uuid(),
+        goodsKind: z.enum(['physical', 'virtual']).optional(),
+        firstOfferFloorYuan: z.number().min(0).nullable().optional(),
+        hardFloorYuan: z.number().min(0).nullable().optional(),
+        freeShippingFloorYuan: z.number().min(0).nullable().optional(),
+        agingRelaxEnabled: z.boolean().optional(),
+        agingDaysThreshold: z.number().int().min(1).max(365).optional(),
+        agingExtraDiscountYuan: z.number().min(0).optional(),
+        linkedMarketRuleId: z.string().uuid().nullable().optional(),
+        negotiationNotes: z.string().max(1000).nullable().optional(),
+        confirmed: z.boolean().describe('必须显式为 true，确认更新商品议价底线'),
+      },
+    },
+    async (args) => runTool(backend, { toolName: 'ops_set_product_pricing', requiredScope: 'products:write' }, args, async () => {
+      if (args.confirmed !== true) {
+        throw new ServiceError(409, 'CONFIRMATION_REQUIRED', '修改商品底价红线会直接影响 AI 客服议价与自动调价下限，必须先向用户确认并传入 confirmed=true');
+      }
+      const { confirmed: _confirmed, ...rest } = args;
+      return backend.opsSetProductPricing(rest);
+    }),
+  );
 }
 
 /**
@@ -850,6 +955,68 @@ export function createDirectMcpBackend(runtime: AppRuntime, authContext: AuthCon
         traceId,
       });
     },
+
+    async opsListBuyerRisk(input) {
+      if (input.accountId) assertApiKeyAccountAllowed(authContext, input.accountId);
+      return {
+        items: await runtime.opsRiskPricing.listBuyerRisk(adminId, {
+          accountId: input.accountId,
+          riskLevel: input.riskLevel as import('./ops-domain.js').BuyerRiskLevel | undefined,
+          q: input.q,
+          limit: input.limit,
+        }),
+      };
+    },
+
+    async opsUpsertBuyerRisk(input) {
+      if (input.accountId) assertApiKeyAccountAllowed(authContext, input.accountId);
+      const entry = await runtime.opsRiskPricing.upsertBuyerRisk({
+        adminId,
+        accountId: input.accountId,
+        buyerRef: input.buyerRef,
+        buyerNickname: input.buyerNickname,
+        riskLevel: input.riskLevel,
+        blockAutoDelivery: input.blockAutoDelivery,
+        forceHandoff: input.forceHandoff,
+        reason: input.reason,
+        tags: input.tags,
+        source: 'mcp',
+        requestId,
+        traceId,
+      });
+      return { entry };
+    },
+
+    async opsDeleteBuyerRisk(input) {
+      return runtime.opsRiskPricing.deleteBuyerRisk(adminId, input.entryId, requestId, traceId);
+    },
+
+    async opsGetProductPricing(input) {
+      const policy = await runtime.opsRiskPricing.getProductPricingPolicy(adminId, input.productId);
+      assertApiKeyAccountAllowed(authContext, policy.accountId);
+      return { policy };
+    },
+
+    async opsSetProductPricing(input) {
+      const existing = await runtime.store.getProduct(adminId, input.productId);
+      if (existing) assertApiKeyAccountAllowed(authContext, existing.accountId);
+      const policy = await runtime.opsRiskPricing.upsertProductPricingPolicy({
+        adminId,
+        productId: input.productId,
+        goodsKind: input.goodsKind,
+        firstOfferFloorMinor: input.firstOfferFloorYuan === null ? null : input.firstOfferFloorYuan === undefined ? undefined : Math.round(input.firstOfferFloorYuan * 100),
+        hardFloorMinor: input.hardFloorYuan === null ? null : input.hardFloorYuan === undefined ? undefined : Math.round(input.hardFloorYuan * 100),
+        freeShippingFloorMinor: input.freeShippingFloorYuan === null ? null : input.freeShippingFloorYuan === undefined ? undefined : Math.round(input.freeShippingFloorYuan * 100),
+        agingRelaxEnabled: input.agingRelaxEnabled,
+        agingDaysThreshold: input.agingDaysThreshold,
+        agingExtraDiscountMinor: input.agingExtraDiscountYuan === undefined ? undefined : Math.round(input.agingExtraDiscountYuan * 100),
+        linkedMarketRuleId: input.linkedMarketRuleId,
+        negotiationNotes: input.negotiationNotes,
+        requestId,
+        traceId,
+      });
+      return { policy };
+    },
   };
 }
 
@@ -865,7 +1032,7 @@ export function createHttpProxyMcpBackend(options: {
   const baseUrl = options.apiBaseUrl.replace(/\/$/, '');
   const fetchImpl = options.fetchImpl ?? fetch;
 
-  async function apiCall(method: 'GET' | 'POST' | 'PATCH' | 'DELETE', path: string, body?: Record<string, unknown>, idempotencyKey?: string): Promise<unknown> {
+  async function apiCall(method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE', path: string, body?: Record<string, unknown>, idempotencyKey?: string): Promise<unknown> {
     const headers: Record<string, string> = {
       authorization: `Bearer ${options.apiKey}`,
       accept: 'application/json',
@@ -993,6 +1160,21 @@ export function createHttpProxyMcpBackend(options: {
     marketInquireDeal: (input) => apiCall('POST', `/api/v1/market/deals/${encodeURIComponent(input.dealId)}/inquire`, {
       accountId: input.accountId,
       message: input.message,
+    }),
+    opsListBuyerRisk: (input) => apiCall('GET', `/api/v1/ops/buyer-risk${qs(input)}`),
+    opsUpsertBuyerRisk: (input) => apiCall('POST', '/api/v1/ops/buyer-risk', { ...input, source: 'mcp' }),
+    opsDeleteBuyerRisk: (input) => apiCall('DELETE', `/api/v1/ops/buyer-risk/${encodeURIComponent(input.entryId)}`),
+    opsGetProductPricing: (input) => apiCall('GET', `/api/v1/products/${encodeURIComponent(input.productId)}/pricing-policy`),
+    opsSetProductPricing: (input) => apiCall('PUT', `/api/v1/products/${encodeURIComponent(input.productId)}/pricing-policy`, {
+      goodsKind: input.goodsKind,
+      firstOfferFloorMinor: input.firstOfferFloorYuan === null ? null : input.firstOfferFloorYuan === undefined ? undefined : Math.round(input.firstOfferFloorYuan * 100),
+      hardFloorMinor: input.hardFloorYuan === null ? null : input.hardFloorYuan === undefined ? undefined : Math.round(input.hardFloorYuan * 100),
+      freeShippingFloorMinor: input.freeShippingFloorYuan === null ? null : input.freeShippingFloorYuan === undefined ? undefined : Math.round(input.freeShippingFloorYuan * 100),
+      agingRelaxEnabled: input.agingRelaxEnabled,
+      agingDaysThreshold: input.agingDaysThreshold,
+      agingExtraDiscountMinor: input.agingExtraDiscountYuan === undefined ? undefined : Math.round(input.agingExtraDiscountYuan * 100),
+      linkedMarketRuleId: input.linkedMarketRuleId,
+      negotiationNotes: input.negotiationNotes,
     }),
   };
 }

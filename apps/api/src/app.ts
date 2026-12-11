@@ -93,6 +93,10 @@ import { AccountProxyRuntime } from './market-proxy.js';
 import { XianyuMarketInquireAdapter, type MarketInquirePort } from './xianyu-market-inquire.js';
 import { XianyuMarketSearchAdapter, type MarketSearchPort } from './xianyu-market-search.js';
 import type { MarketAiEvalStatus, MarketItemStatus, MarketWatchRuleType } from './market-domain.js';
+import { MemoryOpsRepository, type OpsRepository } from './ops-repository.js';
+import { PostgresOpsRepository } from './ops-postgres.js';
+import { OpsRiskAndPricingService } from './ops-service.js';
+import type { BuyerRiskLevel } from './ops-domain.js';
 
 export interface AppRuntime {
   config: AppConfig;
@@ -104,6 +108,8 @@ export interface AppRuntime {
   notificationDispatchWorker: NotificationDispatchWorker;
   market: MarketService;
   marketMonitorWorker: MarketMonitorWorker;
+  opsRepository: OpsRepository;
+  opsRiskPricing: OpsRiskAndPricingService;
   accounts: AccountService;
   coupons: CouponService;
   orders: OrderService;
@@ -190,6 +196,9 @@ export function createApp(config: AppConfig = loadConfig(), options: CreateAppOp
   const notificationDispatchWorker = new NotificationDispatchWorker(notificationRepository, notifications, {
     onError: (error) => console.error(JSON.stringify({ component: 'notification-dispatch-worker', event: 'poll_failed', error: error instanceof Error ? error.message : String(error) })),
   });
+  const marketRepository = store instanceof PostgresStore ? new PostgresMarketRepository(store.pool) : new MemoryMarketRepository();
+  const opsRepository: OpsRepository = store instanceof PostgresStore ? new PostgresOpsRepository(store.pool) : new MemoryOpsRepository();
+  const opsRiskPricing = new OpsRiskAndPricingService(opsRepository, store, marketRepository, notifications);
   let market!: MarketService;
   const accounts = new AccountService(store, async (input) => {
     const auditId = createId();
@@ -267,6 +276,34 @@ export function createApp(config: AppConfig = loadConfig(), options: CreateAppOp
     executionMode: config.productAutomationExecutionMode,
     liveConfirmed: config.productAutomationLiveConfirmed,
     buyerAllowlist: config.buyerAllowlist ?? [],
+  }, async ({ adminId, accountId, buyerRef, orderNo, itemTitle, trigger }) => {
+    const entry = await opsRiskPricing.resolveBuyerRisk(adminId, accountId, buyerRef);
+    if (!entry) return { decision: 'allow' };
+    if (entry.riskLevel === 'blacklist' && entry.blockAutoDelivery) {
+      await opsRiskPricing.recordBuyerRiskHitAndNotify({
+        adminId,
+        accountId,
+        entry,
+        stage: 'auto_delivery',
+        refId: orderNo,
+        itemTitle,
+        actionTaken: `阻断 ${trigger} 自动发货/发卡密`,
+      });
+      return { decision: 'block', reason: 'BUYER_BLACKLISTED' };
+    }
+    if (entry.riskLevel === 'greylist' && entry.blockAutoDelivery) {
+      await opsRiskPricing.recordBuyerRiskHitAndNotify({
+        adminId,
+        accountId,
+        entry,
+        stage: 'auto_delivery',
+        refId: orderNo,
+        itemTitle,
+        actionTaken: `灰名单暂停 ${trigger}，转人工复核`,
+      });
+      return { decision: 'manual_review', reason: 'BUYER_GREYLIST_REVIEW' };
+    }
+    return { decision: 'allow' };
   });
   const productAutomationWorker = new ProductAutomationWorker(store, productAutomationTrigger);
   const credentials = new CredentialService(store, async (input) => {
@@ -396,6 +433,7 @@ export function createApp(config: AppConfig = loadConfig(), options: CreateAppOp
     acknowledgementEvaluator: options.autoReplyAcknowledgementEvaluator,
     godView: autoReplyGodView,
     totalTimeoutMs: autoReplyAgentConfig.totalTimeoutMs,
+    opsRiskPricing,
     onHandoff: async (event) => {
       const account = await store.getAccount(event.adminId, event.accountId);
       const accountLabel = account?.displayName ?? account?.sellerRef ?? event.accountId;
@@ -516,7 +554,6 @@ export function createApp(config: AppConfig = loadConfig(), options: CreateAppOp
       void startXianyuListenerBestEffort(runtime, adminId, resolvedAccountId);
     },
   });
-  const marketRepository = store instanceof PostgresStore ? new PostgresMarketRepository(store.pool) : new MemoryMarketRepository();
   const accountProxyRuntime = new AccountProxyRuntime(
     (accountId) => marketRepository.getAccountProxyCiphertext(accountId),
     config.credentialEncryptionKey || 'development-only-credential-key-change-me',
@@ -708,7 +745,7 @@ export function createApp(config: AppConfig = loadConfig(), options: CreateAppOp
 
   const server = createServer((request, response) => { void handleRequest(runtime, request, response); });
   const runtime: AppRuntime = {
-    config, store, auth, invites, apiKeys, notifications, notificationDispatchWorker, market, marketMonitorWorker, accounts, coupons, orders, orderDelivery, products, productPublisher, productKnowledgeBase, productAutomation, productAutomationTrigger, productAutomationWorker, paymentEventWorker, productSync, credentials, apiKeyCredentials, openaiSettings, modelProviderRuntime, dashboard, messages, autoReply, autoReplyRepair, autoReplyAgentSettings, autoReplyActivity, redisRealtime, verificationRecoveryBridge, imOwnerServer, workspace, piSkills, workspaceCommands, workspaceRuntime, qrLogin, xianyu, xianyuItemDetail, objectStorage, xianyuIm,
+    config, store, auth, invites, apiKeys, notifications, notificationDispatchWorker, market, marketMonitorWorker, opsRepository, opsRiskPricing, accounts, coupons, orders, orderDelivery, products, productPublisher, productKnowledgeBase, productAutomation, productAutomationTrigger, productAutomationWorker, paymentEventWorker, productSync, credentials, apiKeyCredentials, openaiSettings, modelProviderRuntime, dashboard, messages, autoReply, autoReplyRepair, autoReplyAgentSettings, autoReplyActivity, redisRealtime, verificationRecoveryBridge, imOwnerServer, workspace, piSkills, workspaceCommands, workspaceRuntime, qrLogin, xianyu, xianyuItemDetail, objectStorage, xianyuIm,
     server, verification, verificationRealtime, verificationBrowser, passwordLogin, passwordRelogin,
     async listen() {
       await verification?.coordinator.start();
@@ -952,7 +989,7 @@ async function handleRequest(runtime: AppRuntime, request: IncomingMessage, resp
 }
 
 async function dispatch(runtime: AppRuntime, ctx: RequestContext, response: ServerResponse): Promise<{ statusCode: number; body: unknown } | undefined> {
-  const { auth, invites, apiKeys, notifications, market, accounts, coupons, orders, products, productAutomation, productSync, credentials, apiKeyCredentials, dashboard, messages, workspace, piSkills, store, config, xianyuIm, modelProviderRuntime } = runtime;
+  const { auth, invites, apiKeys, notifications, market, opsRiskPricing, accounts, coupons, orders, products, productAutomation, productSync, credentials, apiKeyCredentials, dashboard, messages, workspace, piSkills, store, config, xianyuIm, modelProviderRuntime } = runtime;
   if (ctx.path === '/api/v1/openapi.json' && ctx.method === 'GET') {
     return { statusCode: 200, body: buildOpenApiSpec(config.publicWebUrl ?? '/') };
   }
@@ -1332,6 +1369,85 @@ async function dispatch(runtime: AppRuntime, ctx: RequestContext, response: Serv
       traceId: ctx.traceId,
     });
     return { statusCode: 201, body: success(ctx, result).body };
+  }
+  // ---- Operations Center: Buyer Risk & Product Pricing Policies (VS-5) ----
+  if (ctx.path === '/api/v1/ops/buyer-risk' && ctx.method === 'GET') {
+    const accountId = optionalString(ctx.query.accountId);
+    if (accountId) assertApiKeyAccountAllowed(authContext, accountId);
+    const limit = ctx.query.limit === undefined ? undefined : Number(ctx.query.limit);
+    const items = await opsRiskPricing.listBuyerRisk(authContext.admin.id, {
+      accountId,
+      riskLevel: optionalString(ctx.query.riskLevel) as BuyerRiskLevel | undefined,
+      q: optionalString(ctx.query.q),
+      limit: Number.isFinite(limit) ? limit : undefined,
+    });
+    return { statusCode: 200, body: success(ctx, { items }).body };
+  }
+  if (ctx.path === '/api/v1/ops/buyer-risk' && ctx.method === 'POST') {
+    const accountId = optionalString(ctx.body.accountId);
+    if (accountId) assertApiKeyAccountAllowed(authContext, accountId);
+    const entry = await opsRiskPricing.upsertBuyerRisk({
+      adminId: authContext.admin.id,
+      accountId,
+      buyerRef: String(ctx.body.buyerRef ?? ''),
+      buyerNickname: optionalString(ctx.body.buyerNickname),
+      riskLevel: String(ctx.body.riskLevel ?? 'blacklist'),
+      blockAutoDelivery: ctx.body.blockAutoDelivery === undefined ? undefined : Boolean(ctx.body.blockAutoDelivery),
+      forceHandoff: ctx.body.forceHandoff === undefined ? undefined : Boolean(ctx.body.forceHandoff),
+      reason: String(ctx.body.reason ?? ''),
+      tags: Array.isArray(ctx.body.tags) ? ctx.body.tags.map(String) : undefined,
+      source: optionalString(ctx.body.source),
+      requestId: ctx.requestId,
+      traceId: ctx.traceId,
+    });
+    return { statusCode: 201, body: success(ctx, { entry }).body };
+  }
+  const buyerRiskMatch = ctx.path.match(/^\/api\/v1\/ops\/buyer-risk\/([^/]+)$/);
+  if (buyerRiskMatch && ctx.method === 'PATCH') {
+    const entry = await opsRiskPricing.updateBuyerRisk({
+      adminId: authContext.admin.id,
+      entryId: decodeURIComponent(buyerRiskMatch[1]),
+      buyerNickname: ctx.body.buyerNickname === null ? null : optionalString(ctx.body.buyerNickname),
+      riskLevel: optionalString(ctx.body.riskLevel),
+      blockAutoDelivery: ctx.body.blockAutoDelivery === undefined ? undefined : Boolean(ctx.body.blockAutoDelivery),
+      forceHandoff: ctx.body.forceHandoff === undefined ? undefined : Boolean(ctx.body.forceHandoff),
+      reason: ctx.body.reason === undefined ? undefined : String(ctx.body.reason),
+      tags: Array.isArray(ctx.body.tags) ? ctx.body.tags.map(String) : undefined,
+      requestId: ctx.requestId,
+      traceId: ctx.traceId,
+    });
+    return { statusCode: 200, body: success(ctx, { entry }).body };
+  }
+  if (buyerRiskMatch && ctx.method === 'DELETE') {
+    const deleted = await opsRiskPricing.deleteBuyerRisk(authContext.admin.id, decodeURIComponent(buyerRiskMatch[1]), ctx.requestId, ctx.traceId);
+    return { statusCode: 200, body: success(ctx, deleted).body };
+  }
+  const productPricingMatch = ctx.path.match(/^\/api\/v1\/products\/([^/]+)\/pricing-policy$/);
+  if (productPricingMatch && ctx.method === 'GET') {
+    const policy = await opsRiskPricing.getProductPricingPolicy(authContext.admin.id, decodeURIComponent(productPricingMatch[1]));
+    assertApiKeyAccountAllowed(authContext, policy.accountId);
+    return { statusCode: 200, body: success(ctx, { policy }).body };
+  }
+  if (productPricingMatch && ctx.method === 'PUT') {
+    const productId = decodeURIComponent(productPricingMatch[1]);
+    const existingProduct = await store.getProduct(authContext.admin.id, productId);
+    if (existingProduct) assertApiKeyAccountAllowed(authContext, existingProduct.accountId);
+    const policy = await opsRiskPricing.upsertProductPricingPolicy({
+      adminId: authContext.admin.id,
+      productId,
+      goodsKind: optionalString(ctx.body.goodsKind),
+      firstOfferFloorMinor: ctx.body.firstOfferFloorMinor === null ? null : ctx.body.firstOfferFloorMinor === undefined ? undefined : Number(ctx.body.firstOfferFloorMinor),
+      hardFloorMinor: ctx.body.hardFloorMinor === null ? null : ctx.body.hardFloorMinor === undefined ? undefined : Number(ctx.body.hardFloorMinor),
+      freeShippingFloorMinor: ctx.body.freeShippingFloorMinor === null ? null : ctx.body.freeShippingFloorMinor === undefined ? undefined : Number(ctx.body.freeShippingFloorMinor),
+      agingRelaxEnabled: ctx.body.agingRelaxEnabled === undefined ? undefined : Boolean(ctx.body.agingRelaxEnabled),
+      agingDaysThreshold: ctx.body.agingDaysThreshold === undefined ? undefined : Number(ctx.body.agingDaysThreshold),
+      agingExtraDiscountMinor: ctx.body.agingExtraDiscountMinor === undefined ? undefined : Number(ctx.body.agingExtraDiscountMinor),
+      linkedMarketRuleId: ctx.body.linkedMarketRuleId === null ? null : optionalString(ctx.body.linkedMarketRuleId),
+      negotiationNotes: ctx.body.negotiationNotes === null ? null : optionalString(ctx.body.negotiationNotes),
+      requestId: ctx.requestId,
+      traceId: ctx.traceId,
+    });
+    return { statusCode: 200, body: success(ctx, { policy }).body };
   }
   if (ctx.path === '/api/v1/verification-sessions' || ctx.path.startsWith('/api/v1/verification-sessions/')) {
     if (!runtime.verification || !runtime.verificationRealtime) throw new ServiceError(503, 'VERIFICATION_DISABLED', '远程验证未启用');

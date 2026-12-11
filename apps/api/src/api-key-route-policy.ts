@@ -54,8 +54,8 @@ export function resolveRouteAuthPolicy(method: string, path: string): RouteAuthP
   if (path === '/api/v1/products/sync' && upperMethod === 'POST') return { mode: 'scope', scope: 'products:write' };
   if (path.startsWith('/api/v1/products/publish') && upperMethod === 'POST') return { mode: 'scope', scope: 'products:write' };
   if (path === '/api/v1/products/automation/batch' && upperMethod === 'POST') return { mode: 'scope', scope: 'products:write' };
-  if (/^\/api\/v1\/products\/[^/]+(?:\/(?:detail|automation))?$/.test(path) && (upperMethod === 'GET' || upperMethod === 'HEAD')) return { mode: 'scope', scope: 'products:read' };
-  if (/^\/api\/v1\/products\/[^/]+(?:\/(?:detail|detail\/refresh|automation|knowledge-base\/(?:generate|redact)))?$/.test(path) && (upperMethod === 'POST' || upperMethod === 'PATCH' || upperMethod === 'PUT')) return { mode: 'scope', scope: 'products:write' };
+  if (/^\/api\/v1\/products\/[^/]+(?:\/(?:detail|automation|pricing-policy|cost-profile))?$/.test(path) && (upperMethod === 'GET' || upperMethod === 'HEAD')) return { mode: 'scope', scope: 'products:read' };
+  if (/^\/api\/v1\/products\/[^/]+(?:\/(?:detail|detail\/refresh|automation|pricing-policy|cost-profile|knowledge-base\/(?:generate|redact)))?$/.test(path) && (upperMethod === 'POST' || upperMethod === 'PATCH' || upperMethod === 'PUT')) return { mode: 'scope', scope: 'products:write' };
 
   // Orders
   if (path === '/api/v1/orders' && upperMethod === 'GET') return { mode: 'scope', scope: 'orders:read' };
@@ -77,11 +77,17 @@ export function resolveRouteAuthPolicy(method: string, path: string): RouteAuthP
   // Workspace
   if (path.startsWith('/api/v1/workspace/')) return { mode: 'scope', scope: 'workspace:run' };
 
-  // Market (reserved for VS-3)
+  // Market (VS-3 & VS-4)
   if (path.startsWith('/api/v1/market/')) {
     if (upperMethod === 'GET' || path === '/api/v1/market/search') return { mode: 'scope', scope: 'market:read' };
     if (/\/inquire$/.test(path)) return { mode: 'scope', scope: 'market:engage' };
     return { mode: 'scope', scope: 'market:write' };
+  }
+
+  // Operations center (VS-5 ~ VS-8)
+  if (path.startsWith('/api/v1/ops/')) {
+    if (upperMethod === 'GET' || path === '/api/v1/ops/digests/preview') return { mode: 'scope', scope: 'ops:read' };
+    return { mode: 'scope', scope: 'ops:write' };
   }
 
   return { mode: 'session_only' };
