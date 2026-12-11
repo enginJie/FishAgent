@@ -13,6 +13,11 @@ export interface AuthContext {
   session: SessionRecord;
   csrfToken: string;
   scopes: AccountScopeRecord[];
+  authMethod?: 'session' | 'api_key';
+  apiKeyId?: string;
+  apiKeyPrefix?: string;
+  apiKeyScopes?: ReadonlySet<import('./api-key-domain.js').ApiKeyScope>;
+  restrictedAccountIds?: ReadonlySet<string>;
 }
 
 export class InviteService {

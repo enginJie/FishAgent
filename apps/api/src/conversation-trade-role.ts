@@ -86,6 +86,15 @@ export function isStoredTradeRoleFresh(
     const normalizedBound = normalizeTradeIdentity(conversation.tradeRoleItemRef);
     return !normalizedBound || !normalizedEffective || normalizedBound === normalizedEffective;
   }
+  // Market inquiry conversations initiated by our account as a buyer stay
+  // strictly marked 'buyer' on the inquired item and on itemless follow-up
+  // replies so seller auto-reply never fires on them. If the peer later opens
+  // a different itemRef (e.g. one of our own listed products), re-verify.
+  if (conversation.tradeRole === 'buyer' && conversation.tradeRoleSource === 'market_inquire') {
+    const normalizedEffective = normalizeTradeIdentity(effectiveItemRef ?? conversation.itemRef);
+    const normalizedBound = normalizeTradeIdentity(conversation.tradeRoleItemRef);
+    return !normalizedEffective || !normalizedBound || normalizedBound === normalizedEffective;
+  }
   const normalizedEffective = normalizeTradeIdentity(effectiveItemRef ?? conversation.itemRef);
   const normalizedBound = normalizeTradeIdentity(conversation.tradeRoleItemRef);
   if (normalizedEffective) {
@@ -344,13 +353,14 @@ export class ConversationTradeRoleResolver {
 
     // Pick highest-priority source among unanimous votes
     const priority: Record<ConversationTradeRoleSource, number> = {
-      item_detail: 1,
-      own_product: 2,
-      sold_order: 3,
-      im_payload: 4,
-      local_seed: 5,
-      conflict: 6,
-      unresolved: 7,
+      market_inquire: 1,
+      item_detail: 2,
+      own_product: 3,
+      sold_order: 4,
+      im_payload: 5,
+      local_seed: 6,
+      conflict: 7,
+      unresolved: 8,
     };
     const winning = [...votes].sort((a, b) => priority[a.source] - priority[b.source])[0]!;
     return {

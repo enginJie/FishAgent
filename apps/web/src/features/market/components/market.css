@@ -1,0 +1,277 @@
+.market-page {
+  display: grid;
+  gap: 14px;
+}
+
+.market-hero {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+}
+
+.market-hero h1 {
+  margin: 0 0 6px;
+  font-size: 18px;
+}
+
+.market-hero p {
+  margin: 0;
+  color: var(--muted);
+  font-size: 12px;
+  max-width: 720px;
+}
+
+.market-account-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.market-cooldown-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  border: 1px solid rgba(180, 35, 24, 0.25);
+  background: var(--danger-bg);
+  color: var(--danger);
+}
+
+.market-cooldown-banner strong {
+  display: block;
+  font-size: 13px;
+}
+
+.market-cooldown-banner span {
+  font-size: 11px;
+}
+
+.market-tabs {
+  display: inline-flex;
+  gap: 6px;
+  padding: 4px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: #fff;
+  width: fit-content;
+}
+
+.market-tabs button {
+  border: 0;
+  border-radius: 7px;
+  padding: 8px 14px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.market-tabs button.active {
+  background: var(--soft-blue-bg);
+  color: var(--link);
+}
+
+.market-stack {
+  display: grid;
+  gap: 14px;
+}
+
+.market-form {
+  display: grid;
+  gap: 12px;
+}
+
+.market-form-actions {
+  display: flex;
+  justify-content: flex-end;
+}
+
+.market-deal-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(360px, 1fr));
+  gap: 14px;
+}
+
+.market-deal-card {
+  display: grid;
+  grid-template-columns: 96px minmax(0, 1fr);
+  gap: 12px;
+  align-items: start;
+}
+
+.market-deal-thumb {
+  width: 96px;
+  height: 96px;
+  object-fit: cover;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+}
+
+.market-deal-body {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+}
+
+.market-price-row {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.market-price-now {
+  font-size: 18px;
+  font-weight: 800;
+  color: var(--danger);
+}
+
+.market-price-ref {
+  font-size: 11px;
+  color: var(--sub);
+}
+
+.market-ai-summary {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--muted);
+}
+
+.market-deal-actions {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.market-history-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.2fr);
+  gap: 14px;
+  align-items: start;
+}
+
+.market-bench-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.market-bench-card {
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg);
+  display: grid;
+  gap: 4px;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.market-bench-card strong {
+  color: var(--text);
+}
+
+.market-chart-wrap {
+  margin-bottom: 12px;
+}
+
+.market-chart-svg {
+  width: 100%;
+  height: auto;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: #fff;
+}
+
+.market-chart-grid {
+  stroke: var(--border);
+  stroke-dasharray: 4 4;
+}
+
+.market-chart-label {
+  fill: var(--sub);
+  font-size: 10px;
+}
+
+.market-chart-line {
+  stroke: var(--link);
+  stroke-width: 2.5;
+  stroke-linejoin: round;
+  stroke-linecap: round;
+}
+
+.market-chart-dot {
+  fill: var(--link);
+  stroke: #fff;
+  stroke-width: 1.5;
+}
+
+.market-chart-axis {
+  display: flex;
+  justify-content: space-between;
+  font-size: 10px;
+  color: var(--sub);
+  margin-top: 4px;
+}
+
+.market-chart-empty {
+  padding: 20px;
+  text-align: center;
+  color: var(--sub);
+  font-size: 12px;
+}
+
+.market-proxy-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 12px;
+  align-items: end;
+}
+
+.market-proxy-actions {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.market-inline-drawer {
+  margin-top: 10px;
+  padding: 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--surface-subtle, #f8fafc);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.market-inline-note {
+  margin: 0;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.danger-text {
+  color: #b91c1c;
+}
+
+@media (max-width: 900px) {
+  .market-proxy-row,
+  .market-history-layout,
+  .market-bench-grid,
+  .market-deal-grid {
+    grid-template-columns: 1fr;
+  }
+  .market-deal-card {
+    grid-template-columns: 72px minmax(0, 1fr);
+  }
+  .market-deal-thumb {
+    width: 72px;
+    height: 72px;
+  }
+}

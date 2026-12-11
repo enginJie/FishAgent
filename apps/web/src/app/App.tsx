@@ -17,8 +17,12 @@ import { createWorkspaceApi } from '../features/workspace/api';
 import { WorkspacePage } from '../features/workspace/components/WorkspacePage';
 import { createOrdersApi } from '../features/orders/api';
 import { OrdersPage } from '../features/orders/components/OrdersPage';
+import { createMarketApi } from '../features/market/api';
+import { MarketPage } from '../features/market/components/MarketPage';
 import { createAutoReplyAgentSettingsApi, createCredentialApi, createOpenAISettingsApi, createInviteApi } from '../features/settings/api';
 import { createModelProviderApi } from '../features/settings/model-provider-api';
+import { createApiKeysApi } from '../features/settings/api-keys-api';
+import { createNotificationsApi } from '../features/settings/notifications-api';
 import { SettingsPage } from '../features/settings/components/SettingsPage';
 import { AccountContextProvider } from './account-context';
 import { AccountRiskFeedback } from './AccountRiskFeedback';
@@ -56,6 +60,7 @@ function iconFor(name: string) {
     box: 'm12 3 8 4.5v9L12 21l-8-4.5v-9L12 3Zm0 9 8-4.5M12 12v9M4 7.5 12 12',
     ticket: 'M4 7a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v3a2 2 0 1 0 0 4v3a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2v-3a2 2 0 1 0 0-4V7Zm8-2v14',
     cart: 'M4 5h2l1.5 10h9.5l2-7H7m2 12h.01M17 20h.01',
+    radar: 'M12 3a9 9 0 1 0 9 9h-9V3Zm0 9 6-6',
     gear: 'M12 8.5a3.5 3.5 0 1 0 0 7 3.5 3.5 0 0 0 0-7Zm0-5v2m0 13v2M4.93 4.93l1.42 1.42m11.3 11.3 1.42 1.42M3 12h2m14 0h2M4.93 19.07l1.42-1.42m11.3-11.3 1.42-1.42',
   };
   return <svg aria-hidden="true" viewBox="0 0 24 24" className="nav-icon"><path d={paths[name] ?? paths.grid} /></svg>;
@@ -90,11 +95,14 @@ export default function App() {
   const messagesApi = useMemo(() => createMessagesApi({ get: transport.get, post: transport.post, baseUrl: import.meta.env.VITE_API_BASE_URL ?? undefined }), [transport]);
   const workspaceApi = useMemo(() => createWorkspaceApi({ get: transport.get, post: transport.post, delete: transport.delete }, { baseUrl: import.meta.env.VITE_API_BASE_URL ?? '' }), [transport]);
   const ordersApi = useMemo(() => createOrdersApi({ get: transport.get, post: transport.post }), [transport]);
+  const marketApi = useMemo(() => createMarketApi({ get: transport.get, post: transport.post, patch: transport.patch, delete: transport.delete }), [transport]);
   const inviteApi = useMemo(() => createInviteApi({ get: transport.get, post: transport.post, delete: transport.delete }), [transport]);
   const settingsApi = useMemo(() => createCredentialApi({ get: transport.get, post: transport.post, patch: transport.patch }), [transport]);
   const autoReplyAgentSettingsApi = useMemo(() => createAutoReplyAgentSettingsApi({ get: transport.get, patch: transport.patch }), [transport]);
   const openaiSettingsApi = useMemo(() => createOpenAISettingsApi({ get: transport.get, post: transport.post, patch: transport.patch }), [transport]);
   const modelProviderApi = useMemo(() => createModelProviderApi({ get: transport.get }), [transport]);
+  const apiKeysApi = useMemo(() => createApiKeysApi({ get: transport.get, post: transport.post, patch: transport.patch, delete: transport.delete }), [transport]);
+  const notificationsApi = useMemo(() => createNotificationsApi({ get: transport.get, post: transport.post, patch: transport.patch, delete: transport.delete }), [transport]);
   const agentDynamicsApi = useMemo<AgentDynamicsApi>(() => apiMode === 'live' ? createAgentDynamicsApi({ get: transport.get }) : createMockAgentDynamicsApi(), [transport]);
   const dashboardApi = useMemo(() => dashboardMode === 'live' ? createDashboardApi({ get: transport.get }) : createMockDashboardApi(), [dashboardMode, transport]);
 
@@ -112,12 +120,12 @@ export default function App() {
 
   return <AuthGate api={authApi} sessionBoundary={sessionBoundary}>
     {(admin, auth) => <ToastProvider><AccountContextProvider api={accountsApi}><AccountVerificationProvider transport={transport} baseUrl={import.meta.env.VITE_API_BASE_URL ?? ''}>
-      <AuthenticatedShell admin={admin} onLogout={auth.logout} logoutBusy={auth.busy} page={page} accountsApi={accountsApi} productsApi={productsApi} productAutomationApi={productAutomationApi} couponsApi={couponsApi} messagesApi={messagesApi} workspaceApi={workspaceApi} ordersApi={ordersApi} settingsApi={settingsApi} inviteApi={inviteApi} autoReplyAgentSettingsApi={autoReplyAgentSettingsApi} openaiSettingsApi={openaiSettingsApi} modelProviderApi={modelProviderApi} agentDynamicsApi={agentDynamicsApi} dashboardApi={dashboardApi} navigate={navigate} />
+      <AuthenticatedShell admin={admin} onLogout={auth.logout} logoutBusy={auth.busy} page={page} accountsApi={accountsApi} productsApi={productsApi} productAutomationApi={productAutomationApi} couponsApi={couponsApi} messagesApi={messagesApi} workspaceApi={workspaceApi} ordersApi={ordersApi} marketApi={marketApi} settingsApi={settingsApi} inviteApi={inviteApi} autoReplyAgentSettingsApi={autoReplyAgentSettingsApi} openaiSettingsApi={openaiSettingsApi} modelProviderApi={modelProviderApi} apiKeysApi={apiKeysApi} notificationsApi={notificationsApi} agentDynamicsApi={agentDynamicsApi} dashboardApi={dashboardApi} navigate={navigate} />
     </AccountVerificationProvider></AccountContextProvider></ToastProvider>}
   </AuthGate>;
 }
 
-export function AuthenticatedShell({ admin, onLogout = async () => undefined, logoutBusy = false, page, accountsApi, productsApi, productAutomationApi, couponsApi, messagesApi, workspaceApi, ordersApi, settingsApi, inviteApi, autoReplyAgentSettingsApi, openaiSettingsApi, modelProviderApi, agentDynamicsApi, dashboardApi, navigate }: { admin?: AdminProfile | null; onLogout?: () => Promise<void>; logoutBusy?: boolean; page: PageKey; accountsApi: ReturnType<typeof createAccountsApi>; productsApi: ReturnType<typeof createProductsApi>; productAutomationApi: ReturnType<typeof createProductAutomationApi>; couponsApi: ReturnType<typeof createCouponsApi>; messagesApi: ReturnType<typeof createMessagesApi>; workspaceApi: ReturnType<typeof createWorkspaceApi>; ordersApi: ReturnType<typeof createOrdersApi>; settingsApi: ReturnType<typeof createCredentialApi>; inviteApi: ReturnType<typeof createInviteApi>; autoReplyAgentSettingsApi: ReturnType<typeof createAutoReplyAgentSettingsApi>; openaiSettingsApi: ReturnType<typeof createOpenAISettingsApi>; modelProviderApi: ReturnType<typeof createModelProviderApi>; agentDynamicsApi: AgentDynamicsApi; dashboardApi: ReturnType<typeof createDashboardApi>; navigate: (next: PageKey) => void }) {
+export function AuthenticatedShell({ admin, onLogout = async () => undefined, logoutBusy = false, page, accountsApi, productsApi, productAutomationApi, couponsApi, messagesApi, workspaceApi, ordersApi, marketApi, settingsApi, inviteApi, autoReplyAgentSettingsApi, openaiSettingsApi, modelProviderApi, apiKeysApi, notificationsApi, agentDynamicsApi, dashboardApi, navigate }: { admin?: AdminProfile | null; onLogout?: () => Promise<void>; logoutBusy?: boolean; page: PageKey; accountsApi: ReturnType<typeof createAccountsApi>; productsApi: ReturnType<typeof createProductsApi>; productAutomationApi: ReturnType<typeof createProductAutomationApi>; couponsApi: ReturnType<typeof createCouponsApi>; messagesApi: ReturnType<typeof createMessagesApi>; workspaceApi: ReturnType<typeof createWorkspaceApi>; ordersApi: ReturnType<typeof createOrdersApi>; marketApi?: ReturnType<typeof createMarketApi>; settingsApi: ReturnType<typeof createCredentialApi>; inviteApi: ReturnType<typeof createInviteApi>; autoReplyAgentSettingsApi: ReturnType<typeof createAutoReplyAgentSettingsApi>; openaiSettingsApi: ReturnType<typeof createOpenAISettingsApi>; modelProviderApi: ReturnType<typeof createModelProviderApi>; apiKeysApi?: ReturnType<typeof createApiKeysApi>; notificationsApi?: ReturnType<typeof createNotificationsApi>; agentDynamicsApi: AgentDynamicsApi; dashboardApi: ReturnType<typeof createDashboardApi>; navigate: (next: PageKey) => void }) {
   const dashboardApiMode = resolveDashboardMode(apiMode, import.meta.env.VITE_DASHBOARD_MODE);
   const candidateAdminName = admin?.displayName?.trim() ?? '';
   const adminName = candidateAdminName && !/^[?？]+$/.test(candidateAdminName) ? candidateAdminName : '管理员';
@@ -170,7 +178,7 @@ export function AuthenticatedShell({ admin, onLogout = async () => undefined, lo
             <div hidden={page !== 'messages'}>
               <MessagesPage api={messagesApi} active={page === 'messages'} />
             </div>
-            {page !== 'messages' && renderAuthenticatedPage({ adminRole: admin?.role, inviteApi, page, accountsApi, productsApi, productAutomationApi, couponsApi, messagesApi, workspaceApi, ordersApi, settingsApi, autoReplyAgentSettingsApi, openaiSettingsApi, modelProviderApi, agentDynamicsApi, dashboardApi, dashboardApiMode, onNavigate: navigate })}
+            {page !== 'messages' && renderAuthenticatedPage({ adminRole: admin?.role, inviteApi, page, accountsApi, productsApi, productAutomationApi, couponsApi, messagesApi, workspaceApi, ordersApi, marketApi, settingsApi, autoReplyAgentSettingsApi, openaiSettingsApi, modelProviderApi, apiKeysApi, notificationsApi, agentDynamicsApi, dashboardApi, dashboardApiMode, onNavigate: navigate })}
           </main>
         </div>
       </div>
@@ -196,18 +204,21 @@ type AuthenticatedPageProps = {
   messagesApi: ReturnType<typeof createMessagesApi>;
   workspaceApi: ReturnType<typeof createWorkspaceApi>;
   ordersApi: ReturnType<typeof createOrdersApi>;
+  marketApi?: ReturnType<typeof createMarketApi>;
   settingsApi: ReturnType<typeof createCredentialApi>;
   inviteApi: ReturnType<typeof createInviteApi>;
   autoReplyAgentSettingsApi: ReturnType<typeof createAutoReplyAgentSettingsApi>;
   openaiSettingsApi: ReturnType<typeof createOpenAISettingsApi>;
   modelProviderApi: ReturnType<typeof createModelProviderApi>;
+  apiKeysApi?: ReturnType<typeof createApiKeysApi>;
+  notificationsApi?: ReturnType<typeof createNotificationsApi>;
   agentDynamicsApi: AgentDynamicsApi;
   dashboardApi: ReturnType<typeof createDashboardApi>;
   dashboardApiMode: 'live' | 'mock';
   onNavigate: (page: PageKey) => void;
 };
 
-export function renderAuthenticatedPage({ adminRole, page, accountsApi, productsApi, productAutomationApi, couponsApi, messagesApi, workspaceApi, ordersApi, settingsApi, inviteApi, autoReplyAgentSettingsApi, openaiSettingsApi, modelProviderApi, agentDynamicsApi, dashboardApi, dashboardApiMode, onNavigate }: AuthenticatedPageProps) {
+export function renderAuthenticatedPage({ adminRole, page, accountsApi, productsApi, productAutomationApi, couponsApi, messagesApi, workspaceApi, ordersApi, marketApi, settingsApi, inviteApi, autoReplyAgentSettingsApi, openaiSettingsApi, modelProviderApi, apiKeysApi, notificationsApi, agentDynamicsApi, dashboardApi, dashboardApiMode, onNavigate }: AuthenticatedPageProps) {
   switch (page) {
     case 'dashboard':
       return <DashboardPage api={dashboardApi} apiMode={dashboardApiMode} onNavigate={onNavigate} />;
@@ -223,8 +234,10 @@ export function renderAuthenticatedPage({ adminRole, page, accountsApi, products
       return <WorkspacePage api={workspaceApi} />;
     case 'orders':
       return <OrdersPage api={ordersApi} />;
+    case 'market':
+      return marketApi ? <MarketPage api={marketApi} /> : <PlaceholderPage page={page} />;
     case 'settings':
-      return <SettingsPage adminRole={adminRole} inviteApi={inviteApi} api={settingsApi} agentApi={autoReplyAgentSettingsApi} openaiApi={openaiSettingsApi} modelApi={modelProviderApi} />;
+      return <SettingsPage adminRole={adminRole} inviteApi={inviteApi} api={settingsApi} agentApi={autoReplyAgentSettingsApi} openaiApi={openaiSettingsApi} modelApi={modelProviderApi} apiKeysApi={apiKeysApi} notificationsApi={notificationsApi} />;
     case 'agent-dynamics':
       return <AgentDynamicsPage api={agentDynamicsApi} onNavigate={onNavigate} />;
     default:

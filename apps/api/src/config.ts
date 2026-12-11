@@ -69,6 +69,9 @@ export interface AppConfig {
   autoReplyOutcomeReviewWorkerPollMs: number;
   autoReplyOutcomeReviewWorkerBatchSize: number;
   autoReplyOutcomeReviewWorkerLeaseSeconds: number;
+  publicWebUrl?: string;
+  notificationWebhookAllowPrivate: boolean;
+  marketProxyAllowPrivate: boolean;
 }
 
 export const DEFAULT_DATABASE_URL = 'postgres://xianyu:xianyu_dev_only@127.0.0.1:5432/xianyu_agent';
@@ -152,6 +155,9 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     autoReplyAgent,
     productAutomationExecutionMode: productAutomationLive.executionMode,
     productAutomationLiveConfirmed: productAutomationLive.liveConfirmed,
+    publicWebUrl: env.PUBLIC_WEB_URL?.trim() || undefined,
+    notificationWebhookAllowPrivate: asBoolean(env.NOTIFICATION_WEBHOOK_ALLOW_PRIVATE, false),
+    marketProxyAllowPrivate: asBoolean(env.MARKET_PROXY_ALLOW_PRIVATE, false),
   };
 }
 

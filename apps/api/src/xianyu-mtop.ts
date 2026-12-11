@@ -108,6 +108,7 @@ export interface XianyuMtopClientOptions {
   saveCookie: (adminId: string, accountId: string, cookieHeader: string, metadata?: Record<string, string>, expected?: MtopCredential) => Promise<void | MtopCredential>;
   onFailure?: (input: { adminId: string; accountId: string; api: string; errorCode?: string; message?: string; accountInvalid: boolean; recoveryRequest?: VerificationRecoveryRequest; credential?: MtopCredential }) => Promise<void> | void;
   onSuccess?: (input: { adminId: string; accountId: string; api: string; startedAt: string }) => Promise<void> | void;
+  resolveFetch?: (adminId: string, accountId: string) => Promise<((input: string | URL, init?: RequestInit) => Promise<Response>) | undefined>;
 }
 
 export class XianyuMtopClient {
@@ -116,6 +117,7 @@ export class XianyuMtopClient {
   private readonly saveCookie: XianyuMtopClientOptions['saveCookie'];
   private readonly onFailure?: XianyuMtopClientOptions['onFailure'];
   private readonly onSuccess?: XianyuMtopClientOptions['onSuccess'];
+  private readonly resolveFetch?: XianyuMtopClientOptions['resolveFetch'];
 
   constructor(options: XianyuMtopClientOptions) {
     this.timeoutMs = options.timeoutMs ?? 30_000;
@@ -123,6 +125,7 @@ export class XianyuMtopClient {
     this.saveCookie = options.saveCookie;
     this.onFailure = options.onFailure;
     this.onSuccess = options.onSuccess;
+    this.resolveFetch = options.resolveFetch;
   }
 
   /** Buffer Set-Cookie deltas until the caller atomically commits this generation. */
@@ -133,7 +136,8 @@ export class XianyuMtopClient {
     const client = new XianyuMtopClient({ timeoutMs: this.timeoutMs,
       loadCredential: async (admin, account) => admin === adminId && account === accountId ? snapshot : undefined,
       saveCookie: async (_admin, _account, cookieHeader, metadata) => { snapshot = { ...snapshot, cookieHeader, metadata }; },
-      onFailure: input => this.onFailure?.(bindMtopCredential({ ...input }, credential)), onSuccess: this.onSuccess });
+      onFailure: input => this.onFailure?.(bindMtopCredential({ ...input }, credential)), onSuccess: this.onSuccess,
+      resolveFetch: this.resolveFetch });
     return { client, getCredential: () => snapshot };
   }
 
@@ -244,7 +248,8 @@ export class XianyuMtopClient {
       const requestCookieHeader = cookieSnapshot
         ? cookieHeaderForUrl(cookieSnapshot, endpoint.toString(), Date.now(), XIANYU_TOP_SITE)
         : cookieHeader;
-      const response = await fetch(endpoint, {
+      const fetchFn = (await this.resolveFetch?.(adminId, accountId)) ?? fetch;
+      const response = await fetchFn(endpoint, {
         method: 'POST',
         headers: {
           accept: 'application/json, text/javascript, */*; q=0.01',
@@ -604,7 +609,8 @@ export class XianyuMtopClient {
           'user-agent': sessionUserAgent,
           cookie: requestCookieHeader,
         };
-        const response = await fetch(`${requestUrl}?${params.toString()}`, {
+        const fetchFn = (await this.resolveFetch?.(adminId, accountId)) ?? fetch;
+        const response = await fetchFn(`${requestUrl}?${params.toString()}`, {
           method: 'POST',
           headers: requestHeaders,
           body: new URLSearchParams({ data: dataValue }).toString(),

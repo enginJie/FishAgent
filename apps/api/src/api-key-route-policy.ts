@@ -1,0 +1,118 @@
+import type { ApiKeyScope } from './api-key-domain.js';
+import type { AuthContext } from './services.js';
+import { ServiceError } from './services.js';
+
+export type RouteAuthPolicy =
+  | { mode: 'session_only' }
+  | { mode: 'scope'; scope: ApiKeyScope };
+
+/**
+ * Central fail-closed authorization policy for Bearer API Key requests.
+ * Any route not explicitly mapped to an ApiKeyScope defaults to session_only.
+ */
+export function resolveRouteAuthPolicy(method: string, path: string): RouteAuthPolicy {
+  const upperMethod = method.toUpperCase();
+
+  // Security-sensitive admin/auth/login/credential management endpoints are strictly session-only.
+  if (
+    path.startsWith('/api/v1/auth/')
+    || path.startsWith('/api/v1/verification-')
+    || path.startsWith('/api/v1/settings/')
+    || path.startsWith('/api/v1/credentials')
+    || path === '/api/v1/accounts/password-login'
+    || /^\/api\/v1\/accounts\/[^/]+\/(credential|login-sessions|scopes)/.test(path)
+    || /^\/api\/v1\/accounts\/password-login-sessions\//.test(path)
+  ) {
+    return { mode: 'session_only' };
+  }
+
+  // Notifications
+  if (path === '/api/v1/notifications/channels' && upperMethod === 'GET') return { mode: 'scope', scope: 'notifications:read' };
+  if (path === '/api/v1/notifications/channels' && upperMethod === 'POST') return { mode: 'scope', scope: 'notifications:write' };
+  if (/^\/api\/v1\/notifications\/channels\/[^/]+$/.test(path) && (upperMethod === 'PATCH' || upperMethod === 'DELETE')) return { mode: 'scope', scope: 'notifications:write' };
+  if (/^\/api\/v1\/notifications\/channels\/[^/]+\/test$/.test(path) && upperMethod === 'POST') return { mode: 'scope', scope: 'notifications:write' };
+  if (path === '/api/v1/notifications/deliveries' && upperMethod === 'GET') return { mode: 'scope', scope: 'notifications:read' };
+  if (path === '/api/v1/notifications/inbox/poll' && upperMethod === 'POST') return { mode: 'scope', scope: 'notifications:read' };
+  if (path === '/api/v1/notifications/inbox/ack' && upperMethod === 'POST') return { mode: 'scope', scope: 'notifications:write' };
+
+  // Accounts (read-only via API key + market scan policy)
+  if (path === '/api/v1/accounts' && upperMethod === 'GET') return { mode: 'scope', scope: 'accounts:read' };
+  if (path === '/api/v1/accounts/risk-notifications' && upperMethod === 'GET') return { mode: 'scope', scope: 'accounts:read' };
+  if (/^\/api\/v1\/accounts\/[^/]+\/market-policy$/.test(path) && upperMethod === 'GET') return { mode: 'scope', scope: 'market:read' };
+  if (/^\/api\/v1\/accounts\/[^/]+\/market-policy$/.test(path) && upperMethod === 'PATCH') return { mode: 'scope', scope: 'market:write' };
+  if (/^\/api\/v1\/accounts\/[^/]+(?:\/connection)?$/.test(path) && upperMethod === 'GET') return { mode: 'scope', scope: 'accounts:read' };
+
+  // Analytics & observability
+  if (path === '/api/v1/dashboard/snapshot' && upperMethod === 'GET') return { mode: 'scope', scope: 'analytics:read' };
+  if (path === '/api/v1/auto-reply/activity/summary' && upperMethod === 'GET') return { mode: 'scope', scope: 'analytics:read' };
+  if (path === '/api/v1/auto-reply/runs' && upperMethod === 'GET') return { mode: 'scope', scope: 'analytics:read' };
+  if (/^\/api\/v1\/auto-reply\/runs\/[^/]+$/.test(path) && upperMethod === 'GET') return { mode: 'scope', scope: 'analytics:read' };
+
+  // Products
+  if (path === '/api/v1/products' && upperMethod === 'GET') return { mode: 'scope', scope: 'products:read' };
+  if (path === '/api/v1/products' && upperMethod === 'POST') return { mode: 'scope', scope: 'products:write' };
+  if (path === '/api/v1/products/sync' && upperMethod === 'POST') return { mode: 'scope', scope: 'products:write' };
+  if (path.startsWith('/api/v1/products/publish') && upperMethod === 'POST') return { mode: 'scope', scope: 'products:write' };
+  if (path === '/api/v1/products/automation/batch' && upperMethod === 'POST') return { mode: 'scope', scope: 'products:write' };
+  if (/^\/api\/v1\/products\/[^/]+(?:\/(?:detail|automation))?$/.test(path) && (upperMethod === 'GET' || upperMethod === 'HEAD')) return { mode: 'scope', scope: 'products:read' };
+  if (/^\/api\/v1\/products\/[^/]+(?:\/(?:detail|detail\/refresh|automation|knowledge-base\/(?:generate|redact)))?$/.test(path) && (upperMethod === 'POST' || upperMethod === 'PATCH' || upperMethod === 'PUT')) return { mode: 'scope', scope: 'products:write' };
+
+  // Orders
+  if (path === '/api/v1/orders' && upperMethod === 'GET') return { mode: 'scope', scope: 'orders:read' };
+  if (path === '/api/v1/orders/refresh' && upperMethod === 'POST') return { mode: 'scope', scope: 'orders:write' };
+  if (/^\/api\/v1\/orders\/[^/]+$/.test(path) && upperMethod === 'GET') return { mode: 'scope', scope: 'orders:read' };
+  if (/^\/api\/v1\/orders\/[^/]+\/(?:delivery-preview|deliver|retry|cancel)$/.test(path) && upperMethod === 'POST') return { mode: 'scope', scope: 'orders:write' };
+
+  // Coupons
+  if (path === '/api/v1/coupons/batches' && upperMethod === 'GET') return { mode: 'scope', scope: 'coupons:read' };
+  if (path === '/api/v1/coupons/batches' && upperMethod === 'POST') return { mode: 'scope', scope: 'coupons:write' };
+  if (/^\/api\/v1\/coupons\/batches\/[^/]+(?:\/content)?$/.test(path) && (upperMethod === 'GET' || upperMethod === 'HEAD')) return { mode: 'scope', scope: 'coupons:read' };
+  if (/^\/api\/v1\/coupons\/batches\/[^/]+(?:\/(?:items\/import|bind|unbind|void))?$/.test(path) && (upperMethod === 'POST' || upperMethod === 'PATCH' || upperMethod === 'PUT' || upperMethod === 'DELETE')) return { mode: 'scope', scope: 'coupons:write' };
+
+  // Conversations & Messages
+  if (path === '/api/v1/conversations' && upperMethod === 'GET') return { mode: 'scope', scope: 'messages:read' };
+  if (/^\/api\/v1\/conversations\/[^/]+\/messages$/.test(path) && upperMethod === 'GET') return { mode: 'scope', scope: 'messages:read' };
+  if (/^\/api\/v1\/conversations\/[^/]+\/(?:messages|images|read)$/.test(path) && upperMethod === 'POST') return { mode: 'scope', scope: 'messages:write' };
+
+  // Workspace
+  if (path.startsWith('/api/v1/workspace/')) return { mode: 'scope', scope: 'workspace:run' };
+
+  // Market (reserved for VS-3)
+  if (path.startsWith('/api/v1/market/')) {
+    if (upperMethod === 'GET' || path === '/api/v1/market/search') return { mode: 'scope', scope: 'market:read' };
+    if (/\/inquire$/.test(path)) return { mode: 'scope', scope: 'market:engage' };
+    return { mode: 'scope', scope: 'market:write' };
+  }
+
+  return { mode: 'session_only' };
+}
+
+export function enforceApiKeyRouteAccess(authContext: AuthContext, method: string, path: string): void {
+  if (authContext.authMethod !== 'api_key') return;
+  const policy = resolveRouteAuthPolicy(method, path);
+  if (policy.mode === 'session_only') {
+    throw new ServiceError(403, 'SESSION_AUTH_REQUIRED', 'this endpoint requires browser session authentication');
+  }
+  if (!authContext.apiKeyScopes?.has(policy.scope)) {
+    throw new ServiceError(403, 'API_KEY_SCOPE_FORBIDDEN', `missing required api key scope: ${policy.scope}`, { requiredScope: policy.scope });
+  }
+}
+
+export function assertApiKeyAccountAllowed(authContext: AuthContext, accountId: string | undefined): void {
+  if (authContext.authMethod !== 'api_key' || !authContext.restrictedAccountIds || !accountId) return;
+  if (!authContext.restrictedAccountIds.has(accountId)) {
+    throw new ServiceError(403, 'FORBIDDEN', 'account is outside this api key scope');
+  }
+}
+
+export function filterByApiKeyAccounts<T extends { accountId?: string; id?: string }>(
+  authContext: AuthContext,
+  items: T[],
+  key: 'accountId' | 'id' = 'accountId',
+): T[] {
+  if (authContext.authMethod !== 'api_key' || !authContext.restrictedAccountIds) return items;
+  return items.filter((item) => {
+    const target = item[key];
+    return typeof target === 'string' && authContext.restrictedAccountIds!.has(target);
+  });
+}

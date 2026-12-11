@@ -1,0 +1,178 @@
+import { API_KEY_SCOPES } from './api-key-domain.js';
+
+export function buildOpenApiSpec(serverUrl = '/'): Record<string, unknown> {
+  return {
+    openapi: '3.1.0',
+    info: {
+      title: 'FishAgent Open API',
+      version: '0.2.0',
+      description: 'FishAgent 自托管闲鱼 AI 运营平台开放 REST API。支持通过 Authorization: Bearer fa_live_... API Key 鉴权与细粒度 Scope 授权。',
+    },
+    servers: [{ url: serverUrl }],
+    components: {
+      securitySchemes: {
+        bearerApiKey: {
+          type: 'http',
+          scheme: 'bearer',
+          bearerFormat: 'FishAgent API Key (fa_live_<prefix>_<secret>)',
+        },
+        sessionCookie: {
+          type: 'apiKey',
+          in: 'cookie',
+          name: 'session_id',
+        },
+      },
+      schemas: {
+        ApiKeyScope: {
+          type: 'string',
+          enum: [...API_KEY_SCOPES],
+        },
+        NotificationChannelKind: {
+          type: 'string',
+          enum: ['wecom_app', 'hermes_inbox', 'webhook'],
+        },
+        NotificationEventType: {
+          type: 'string',
+          enum: [
+            'market.deal_found',
+            'market.price_drop',
+            'account.risk',
+            'auto_reply.handoff',
+            'delivery.failed',
+            'system.test',
+          ],
+        },
+        Envelope: {
+          type: 'object',
+          properties: {
+            success: { type: 'boolean' },
+            message: { type: ['string', 'null'] },
+            data: {},
+            error: {
+              type: 'object',
+              properties: {
+                code: { type: 'string' },
+                details: {},
+              },
+            },
+            requestId: { type: 'string' },
+            traceId: { type: 'string' },
+          },
+          required: ['success', 'requestId', 'traceId'],
+        },
+      },
+    },
+    security: [{ bearerApiKey: [] }],
+    paths: {
+      '/healthz': {
+        get: { summary: '服务健康检查', security: [], responses: { '200': { description: 'OK' } } },
+      },
+      '/api/v1/openapi.json': {
+        get: { summary: '获取 OpenAPI 3.1 规范', security: [], responses: { '200': { description: 'OpenAPI JSON' } } },
+      },
+      '/mcp': {
+        post: {
+          summary: 'FishAgent 原生 MCP Server（Streamable HTTP，无状态）',
+          description: '支持 Hermes Agent、Claude Desktop、Cursor 等标准 MCP Client 通过 Authorization: Bearer fa_live_... API Key 挂载。',
+          responses: { '200': { description: 'JSON-RPC 2.0 MCP response' }, '401': { description: 'Missing or invalid API key' } },
+        },
+      },
+      '/api/v1/accounts': {
+        get: { summary: '列出授权闲鱼账号与健康概览', 'x-required-scope': 'accounts:read', responses: { '200': { description: 'Account list' } } },
+      },
+      '/api/v1/dashboard/snapshot': {
+        get: {
+          summary: '读取指定账号经营仪表盘快照',
+          'x-required-scope': 'analytics:read',
+          parameters: [
+            { name: 'accountId', in: 'query', required: true, schema: { type: 'string', format: 'uuid' } },
+            { name: 'range', in: 'query', schema: { type: 'string', enum: ['today', '3d', '7d', '1m', 'custom'] } },
+          ],
+          responses: { '200': { description: 'Dashboard snapshot' } },
+        },
+      },
+      '/api/v1/auto-reply/activity/summary': {
+        get: { summary: '读取自动回复 Agent 运行动态概览', 'x-required-scope': 'analytics:read', responses: { '200': { description: 'Activity summary' } } },
+      },
+      '/api/v1/auto-reply/runs': {
+        get: { summary: '分页查询自动回复运行记录', 'x-required-scope': 'analytics:read', responses: { '200': { description: 'Run list' } } },
+      },
+      '/api/v1/products': {
+        get: { summary: '分页查询商品目录', 'x-required-scope': 'products:read', responses: { '200': { description: 'Product list' } } },
+        post: { summary: '创建本地商品草稿', 'x-required-scope': 'products:write', responses: { '201': { description: 'Product created' } } },
+      },
+      '/api/v1/orders': {
+        get: { summary: '分页查询订单与履约状态', 'x-required-scope': 'orders:read', responses: { '200': { description: 'Order list' } } },
+      },
+      '/api/v1/coupons/batches': {
+        get: { summary: '查询卡券批次列表', 'x-required-scope': 'coupons:read', responses: { '200': { description: 'Coupon batches' } } },
+        post: { summary: '创建卡券批次', 'x-required-scope': 'coupons:write', responses: { '201': { description: 'Batch created' } } },
+      },
+      '/api/v1/conversations': {
+        get: { summary: '查询买家会话列表', 'x-required-scope': 'messages:read', responses: { '200': { description: 'Conversation list' } } },
+      },
+      '/api/v1/conversations/{conversationId}/messages': {
+        get: { summary: '查询会话消息历史', 'x-required-scope': 'messages:read', responses: { '200': { description: 'Message list' } } },
+        post: { summary: '发送人工文本消息', 'x-required-scope': 'messages:write', responses: { '201': { description: 'Message sent' } } },
+      },
+      '/api/v1/notifications/channels': {
+        get: { summary: '列出通知渠道（微工作台 / Hermes 收件箱 / Webhook）', 'x-required-scope': 'notifications:read', responses: { '200': { description: 'Channel list' } } },
+        post: { summary: '创建通知渠道', 'x-required-scope': 'notifications:write', responses: { '201': { description: 'Channel created' } } },
+      },
+      '/api/v1/notifications/channels/{channelId}': {
+        patch: { summary: '更新通知渠道配置', 'x-required-scope': 'notifications:write', responses: { '200': { description: 'Channel updated' } } },
+        delete: { summary: '删除通知渠道', 'x-required-scope': 'notifications:write', responses: { '200': { description: 'Channel deleted' } } },
+      },
+      '/api/v1/notifications/channels/{channelId}/test': {
+        post: { summary: '发送真实测试通知并回显渠道响应', 'x-required-scope': 'notifications:write', responses: { '200': { description: 'Test delivery result' } } },
+      },
+      '/api/v1/notifications/deliveries': {
+        get: { summary: '分页查询通知投递日志', 'x-required-scope': 'notifications:read', responses: { '200': { description: 'Delivery list' } } },
+      },
+      '/api/v1/notifications/inbox/poll': {
+        post: { summary: '拉取未消费的 Hermes 收件箱事件', 'x-required-scope': 'notifications:read', responses: { '200': { description: 'Pending inbox events' } } },
+      },
+      '/api/v1/notifications/inbox/ack': {
+        post: { summary: '确认 Hermes 收件箱事件已推送至微信', 'x-required-scope': 'notifications:write', responses: { '200': { description: 'Acknowledged count' } } },
+      },
+      '/api/v1/workspace/runs': {
+        post: { summary: '发起 Workspace Agent 任务', 'x-required-scope': 'workspace:run', responses: { '201': { description: 'Run started' } } },
+      },
+      '/api/v1/accounts/{accountId}/market-policy': {
+        get: { summary: '查看账号低频巡检许可、加密代理状态与风控冷却状态', 'x-required-scope': 'market:read', responses: { '200': { description: 'Market policy' } } },
+        patch: { summary: '开关账号低频巡检许可、配置/清除加密代理或解除冷却', 'x-required-scope': 'market:write', responses: { '200': { description: 'Policy updated' } } },
+      },
+      '/api/v1/market/rules': {
+        get: { summary: '列出关键词搜索与单品盯盘监控规则', 'x-required-scope': 'market:read', responses: { '200': { description: 'Watch rules' } } },
+        post: { summary: '创建监控规则（默认 7 分钟低频 + 夜间降频，可选 L2 买方自动询盘）', 'x-required-scope': 'market:write', responses: { '201': { description: 'Rule created' } } },
+      },
+      '/api/v1/market/rules/{ruleId}/run-now': {
+        post: { summary: '手动立即执行一次规则巡检', 'x-required-scope': 'market:write', responses: { '200': { description: 'Run summary' } } },
+      },
+      '/api/v1/market/rules/{ruleId}/benchmark': {
+        get: { summary: '查询 7d/30d 市场行情中位价、P25 与 P10 分位线', 'x-required-scope': 'market:read', responses: { '200': { description: 'Benchmarks' } } },
+      },
+      '/api/v1/market/search': {
+        post: { summary: '即时低频搜索闲鱼在售商品预览', 'x-required-scope': 'market:read', responses: { '200': { description: 'Search items' } } },
+      },
+      '/api/v1/market/items': {
+        get: { summary: '列出已沉淀的市场商品与历史最低/最高价', 'x-required-scope': 'market:read', responses: { '200': { description: 'Market items' } } },
+      },
+      '/api/v1/market/items/{itemId}/price-history': {
+        get: { summary: '查询指定商品的历史价格变动轨迹', 'x-required-scope': 'market:read', responses: { '200': { description: 'Price snapshots' } } },
+      },
+      '/api/v1/market/deals': {
+        get: { summary: '查询低价捡漏与盯盘降价事件流', 'x-required-scope': 'market:read', responses: { '200': { description: 'Deal events' } } },
+      },
+      '/api/v1/market/deals/{dealId}/inquire': {
+        post: { summary: '向卖家发起高意向买方首条咨询（强制标记 trade_role=buyer、日限额与 24h 卖家冷却）', 'x-required-scope': 'market:engage', responses: { '200': { description: 'Inquiry sent' } } },
+      },
+      '/api/v1/market/inquiries': {
+        get: { summary: '查询买方问询记录与冷却历史', 'x-required-scope': 'market:read', responses: { '200': { description: 'Inquire logs' } } },
+      },
+      '/api/v1/market/deals/{dealId}/convert-to-product-draft': {
+        post: { summary: '结合 7d/30d 历史行情定价参考将捡漏商品一键转为卖家端商品草稿', 'x-required-scope': 'market:write', responses: { '201': { description: 'Product draft created' } } },
+      },
+    },
+  };
+}
