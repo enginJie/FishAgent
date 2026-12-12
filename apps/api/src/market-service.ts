@@ -175,6 +175,16 @@ export class MarketService {
     return this.repository.listRules(adminId, query);
   }
 
+  async getRule(adminId: string, ruleId: string): Promise<MarketWatchRuleRecord | undefined> {
+    if (!UUID_RE.test(ruleId)) return undefined;
+    return this.repository.getRule(adminId, ruleId);
+  }
+
+  async getDealEvent(adminId: string, dealId: string): Promise<MarketDealEventRecord | undefined> {
+    if (!UUID_RE.test(dealId)) return undefined;
+    return this.repository.getDealEvent(adminId, dealId);
+  }
+
   async createRule(input: CreateWatchRuleInput): Promise<MarketWatchRuleRecord> {
     await this.requireScanEnabledAccount(input.adminId, input.monitorAccountId);
     const ruleType = normalizeRuleType(input.ruleType);

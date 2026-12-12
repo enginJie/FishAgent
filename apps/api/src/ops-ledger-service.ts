@@ -196,10 +196,15 @@ export class OpsProfitLedgerService {
     return saved;
   }
 
-  async recomputeOrders(adminId: string, options: { accountId?: string; forceOverride?: boolean } = {}): Promise<{ processed: number; updated: number }> {
+  async recomputeOrders(adminId: string, options: { accountId?: string; accountIds?: string[]; forceOverride?: boolean } = {}): Promise<{ processed: number; updated: number }> {
     const settings = await this.getSettings(adminId);
     const allAccounts = (await this.store.listAccounts(adminId)).items;
-    const accounts = options.accountId ? allAccounts.filter((a) => a.id === options.accountId) : allAccounts;
+    const allowedSet = options.accountIds ? new Set(options.accountIds) : undefined;
+    const accounts = options.accountId
+      ? allAccounts.filter((a) => a.id === options.accountId && (!allowedSet || allowedSet.has(a.id)))
+      : allowedSet
+        ? allAccounts.filter((a) => allowedSet.has(a.id))
+        : allAccounts;
 
     const [pricingPolicies, productCosts, batchCosts] = await Promise.all([
       this.opsRepository.listProductPricingPolicies(adminId),
@@ -308,6 +313,7 @@ export class OpsProfitLedgerService {
 
   async listOrderLedger(adminId: string, filter: {
     accountId?: string;
+    accountIds?: string[];
     goodsKind?: string;
     from?: string;
     to?: string;
@@ -316,20 +322,25 @@ export class OpsProfitLedgerService {
   } = {}): Promise<OrderLedgerEntryRecord[]> {
     const goodsKind = filter.goodsKind ? normalizeGoodsKind(filter.goodsKind) : undefined;
     if (filter.autoSync !== false) {
-      await this.recomputeOrders(adminId, { accountId: filter.accountId });
+      await this.recomputeOrders(adminId, { accountId: filter.accountId, accountIds: filter.accountIds });
     }
-    return this.repository.listOrderLedgerEntries(adminId, {
+    const entries = await this.repository.listOrderLedgerEntries(adminId, {
       accountId: filter.accountId,
       goodsKind,
       from: filter.from,
       to: filter.to,
-      limit: filter.limit,
+      limit: filter.accountIds ? Math.max(filter.limit ?? 200, 1000) : filter.limit,
     });
+    if (!filter.accountIds) return entries;
+    const allowedSet = new Set(filter.accountIds);
+    const filtered = entries.filter((entry) => allowedSet.has(entry.accountId));
+    return filter.limit !== undefined ? filtered.slice(0, filter.limit) : filtered;
   }
 
   async patchOrderLedger(input: {
     adminId: string;
     orderId: string;
+    allowedAccountIds?: ReadonlySet<string>;
     goodsKind?: string;
     refundMinor?: number;
     itemCostMinor?: number;
@@ -343,11 +354,27 @@ export class OpsProfitLedgerService {
     if (!UUID_RE.test(input.orderId)) throw new ServiceError(404, 'NOT_FOUND', '订单账本记录不存在');
     // Ensure ledger has been computed at least once
     let existing = await this.repository.getOrderLedgerEntry(input.adminId, input.orderId);
+    if (existing && input.allowedAccountIds && !input.allowedAccountIds.has(existing.accountId)) {
+      throw new ServiceError(403, 'FORBIDDEN', 'account is outside this api key scope');
+    }
     if (!existing) {
-      await this.recomputeOrders(input.adminId);
+      if (input.allowedAccountIds) {
+        // Check if the order exists under a disallowed account before recomputing allowed accounts only
+        const allOrders = (await this.store.listOrders(input.adminId, { page: 1, pageSize: 500 })).items;
+        const foundOrder = allOrders.find((order) => order.id === input.orderId);
+        if (foundOrder && !input.allowedAccountIds.has(foundOrder.accountId)) {
+          throw new ServiceError(403, 'FORBIDDEN', 'account is outside this api key scope');
+        }
+        await this.recomputeOrders(input.adminId, { accountIds: [...input.allowedAccountIds] });
+      } else {
+        await this.recomputeOrders(input.adminId);
+      }
       existing = await this.repository.getOrderLedgerEntry(input.adminId, input.orderId);
     }
     if (!existing) throw new ServiceError(404, 'NOT_FOUND', '订单账本记录不存在');
+    if (input.allowedAccountIds && !input.allowedAccountIds.has(existing.accountId)) {
+      throw new ServiceError(403, 'FORBIDDEN', 'account is outside this api key scope');
+    }
 
     const settings = await this.getSettings(input.adminId);
     const goodsKind = input.goodsKind !== undefined ? normalizeGoodsKind(input.goodsKind) : existing.goodsKind;
@@ -400,6 +427,7 @@ export class OpsProfitLedgerService {
   }): Promise<ProfitSummaryReport> {
     const entries = await this.listOrderLedger(input.adminId, {
       accountId: input.accountId,
+      accountIds: input.accountIds,
       goodsKind: input.goodsKind,
       from: input.from,
       to: input.to,
@@ -439,9 +467,14 @@ export class OpsProfitLedgerService {
     };
   }
 
-  async getInventoryAging(adminId: string, accountId?: string, nowMs = Date.now()): Promise<InventoryAgingReport> {
+  async getInventoryAging(adminId: string, accountId?: string, nowMs = Date.now(), accountIds?: string[]): Promise<InventoryAgingReport> {
     const allAccounts = (await this.store.listAccounts(adminId)).items;
-    const accounts = accountId ? allAccounts.filter((a) => a.id === accountId) : allAccounts;
+    const allowedSet = accountIds ? new Set(accountIds) : undefined;
+    const accounts = accountId
+      ? allAccounts.filter((a) => a.id === accountId && (!allowedSet || allowedSet.has(a.id)))
+      : allowedSet
+        ? allAccounts.filter((a) => allowedSet.has(a.id))
+        : allAccounts;
     const accountNames = new Map(accounts.map((a) => [a.id, a.displayName ?? a.id]));
 
     const [pricingPolicies, productCosts, batchCosts] = await Promise.all([
@@ -546,7 +579,7 @@ export class OpsProfitLedgerService {
     };
   }
 
-  async exportCsv(adminId: string, filter: { accountId?: string; goodsKind?: string; from?: string; to?: string } = {}): Promise<string> {
+  async exportCsv(adminId: string, filter: { accountId?: string; accountIds?: string[]; goodsKind?: string; from?: string; to?: string } = {}): Promise<string> {
     const entries = await this.listOrderLedger(adminId, { ...filter, limit: 2000 });
     const accounts = (await this.store.listAccounts(adminId)).items;
     const accountNames = new Map(accounts.map((a) => [a.id, a.displayName ?? a.id]));

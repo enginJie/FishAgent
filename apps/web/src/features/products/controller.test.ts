@@ -33,4 +33,17 @@ describe('products controller error boundary', () => {
   it('keeps slider validation guidance for product sync failures', () => {
     expect(toProductsMutationError({ status: 409, payload: { error: { code: 'ACCOUNT_REAUTH_REQUIRED', details: { errorCode: 'ACCOUNT_VALIDATION_REQUIRED' } } } })).toMatchObject({ code: 'ACCOUNT_REAUTH_REQUIRED', reason: 'SLIDER_VALIDATION', retryable: false, message: expect.stringContaining('商品详情页完成滑块验证') });
   });
+
+  it('maps PRODUCT_HAS_ORDERS and PRODUCT_DELETE_NOT_ALLOWED distinctly from version conflicts', () => {
+    expect(toProductsMutationError({ status: 409, payload: { message: '该商品草稿已关联订单记录，无法删除', error: { code: 'PRODUCT_HAS_ORDERS' } } })).toMatchObject({
+      code: 'UNKNOWN',
+      retryable: false,
+      message: '该商品草稿已关联订单记录，无法删除',
+    });
+    expect(toProductsMutationError({ status: 409, payload: { error: { code: 'PRODUCT_DELETE_NOT_ALLOWED' } } })).toMatchObject({
+      code: 'UNKNOWN',
+      retryable: false,
+      message: expect.stringContaining('本地商品草稿'),
+    });
+  });
 });

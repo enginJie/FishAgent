@@ -47,6 +47,11 @@ export class OpsDigestAndStockService {
     return this.repository.listSchedules(adminId);
   }
 
+  async getSchedule(adminId: string, scheduleId: string): Promise<DigestScheduleRecord | undefined> {
+    if (!UUID_RE.test(scheduleId)) return undefined;
+    return this.repository.getSchedule(adminId, scheduleId);
+  }
+
   async createSchedule(input: {
     adminId: string;
     name: string;
@@ -571,11 +576,12 @@ export class OpsDigestAndStockService {
   async checkAndNotifyLowStock(input: {
     adminId: string;
     accountId?: string;
+    accountIds?: string[];
     nowMs?: number;
   }): Promise<{ checked: number; alerted: number; lowStockBatches: CouponStockStatusItem[] }> {
     const nowMs = input.nowMs ?? Date.now();
     const statuses = await this.listCouponStockStatuses(input.adminId, {
-      accountIds: input.accountId ? [input.accountId] : undefined,
+      accountIds: input.accountId ? [input.accountId] : input.accountIds,
       nowMs,
     });
     const rules = await this.repository.listCouponStockAlertRules(input.adminId);

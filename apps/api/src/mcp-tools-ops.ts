@@ -22,11 +22,9 @@ const nonSecretChannelConfigSchema = z.object({
   agentId: z.number().int().min(1).optional(),
   toUser: z.string().max(200).optional(),
   msgType: z.enum(['news', 'textcard', 'markdown', 'text']).optional(),
-  apiBaseUrl: z.string().url().optional(),
   label: z.string().max(120).optional(),
   url: z.string().url().optional(),
   timeoutMs: z.number().int().min(500).max(60000).optional(),
-  allowPrivateNetwork: z.boolean().optional(),
 });
 
 export function registerOpsAndMarketMcpTools(server: McpServer, backend: FishAgentMcpBackend): void {
@@ -701,13 +699,27 @@ export function registerOpsAndMarketMcpTools(server: McpServer, backend: FishAge
     'ops_list_stale_listings',
     {
       title: '诊断滞销商品与偏离行情的调价建议',
-      description: '纯本地分析在售商品的上架天数、近期想要变化、与关联 7d 行情中位价的偏离度及安全建议价（严格不低于商品绝对底价）。',
+      description: '纯本地分析在售商品的上架天数、近期想要变化、与关联 7d 行情中位价的偏离度及安全建议价（严格不低于商品绝对底价）。默认只读；若传 enqueueSuggestions=true 生成待审批任务则需 ops:write 权限与 confirmed=true。',
       inputSchema: {
         accountId: z.string().uuid().optional(),
-        enqueueSuggestions: z.boolean().optional().describe('是否同步生成待审批阶梯调价任务'),
+        enqueueSuggestions: z.boolean().optional().describe('是否同步生成待审批阶梯调价任务（为 true 时必须传 confirmed=true）'),
+        confirmed: z.boolean().optional().describe('仅当 enqueueSuggestions=true 时必填且必须为 true'),
       },
     },
-    async (args) => runMcpTool(backend, { toolName: 'ops_list_stale_listings', requiredScope: 'ops:read' }, args, () => backend.opsListStaleListings(args)),
+    async (args) => runMcpTool(
+      backend,
+      { toolName: 'ops_list_stale_listings', requiredScope: args.enqueueSuggestions === true ? 'ops:write' : 'ops:read' },
+      args,
+      async () => {
+        if (args.enqueueSuggestions === true) {
+          assertMcpConfirmed(args.confirmed === true, '生成待审批阶梯调价任务会写入审批队列并触发通知，请先向用户确认并传入 confirmed=true');
+        }
+        return backend.opsListStaleListings({
+          accountId: args.accountId,
+          enqueueSuggestions: args.enqueueSuggestions,
+        });
+      },
+    ),
   );
 
   server.registerTool(

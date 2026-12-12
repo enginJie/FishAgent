@@ -367,6 +367,11 @@ export class MemoryStore implements Store {
     for (const notification of this.riskNotifications.values()) if (notification.adminId === adminId && !notification.read && await this.hasAccountScope(adminId, notification.accountId)) result.push({ id: notification.id, accountId: notification.accountId, eventType: notification.eventType, createdAt: notification.createdAt });
     return result.sort((a, b) => b.createdAt.localeCompare(a.createdAt)).slice(0, 100);
   }
+  async getRiskNotification(adminId: string, id: string): Promise<{ id: string; accountId: string; eventType: 'verification_required' | 'verification_cleared'; createdAt: string } | undefined> {
+    const notification = this.riskNotifications.get(`${id}:${adminId}`);
+    if (!notification || !(await this.hasAccountScope(adminId, notification.accountId))) return undefined;
+    return { id: notification.id, accountId: notification.accountId, eventType: notification.eventType, createdAt: notification.createdAt };
+  }
   async acknowledgeRiskNotification(adminId: string, id: string): Promise<boolean> {
     const notification = this.riskNotifications.get(`${id}:${adminId}`);
     if (!notification || notification.read || !(await this.hasAccountScope(adminId, notification.accountId))) return false;
