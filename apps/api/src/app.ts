@@ -76,7 +76,7 @@ import {OfficialPasswordDeviceFactory} from './password-device-sdk.js';
 import { ApiKeyService, MemoryApiKeyRateLimiter, extractBearerToken } from './api-key-service.js';
 import { MemoryApiKeyRepository } from './api-key-repository.js';
 import { PostgresApiKeyRepository } from './api-key-postgres.js';
-import { assertApiKeyAccountAllowed, enforceApiKeyRouteAccess, filterByApiKeyAccounts } from './api-key-route-policy.js';
+import { assertApiKeyAccountAllowed, assertApiKeyNotificationChannelConfigSafe, enforceApiKeyRouteAccess, filterByApiKeyAccounts } from './api-key-route-policy.js';
 import { buildOpenApiSpec } from './openapi-spec.js';
 import { NotificationService } from './notification-service.js';
 import { MemoryNotificationRepository } from './notification-repository.js';
@@ -1098,7 +1098,10 @@ async function dispatch(runtime: AppRuntime, ctx: RequestContext, response: Serv
       ? await auth.contextWithoutTouch(ctx.cookies.session_id) : await requireAuth(runtime, ctx);
   if (!authContext) throw new ServiceError(401, 'UNAUTHENTICATED', 'session required');
   enforceApiKeyRouteAccess(authContext, ctx.method, ctx.path);
-  assertApiKeyAccountAllowed(authContext, optionalString(ctx.query.accountId) ?? optionalString(ctx.body.accountId));
+  assertApiKeyAccountAllowed(authContext, optionalString(ctx.query.accountId));
+  assertApiKeyAccountAllowed(authContext, optionalString(ctx.body.accountId));
+  assertApiKeyAccountAllowed(authContext, optionalString(ctx.body.targetAccountId));
+  assertApiKeyAccountAllowed(authContext, optionalString(ctx.body.monitorAccountId));
   if (ctx.path === '/api/v1/auth/api-keys' && ctx.method === 'GET') {
     return { statusCode: 200, body: success(ctx, { items: await apiKeys.list(authContext.admin.id) }).body };
   }
@@ -1149,18 +1152,21 @@ async function dispatch(runtime: AppRuntime, ctx: RequestContext, response: Serv
     return { statusCode: 200, body: success(ctx, { items: await notifications.listChannels(authContext.admin.id) }).body };
   }
   if (ctx.path === '/api/v1/notifications/channels' && ctx.method === 'POST') {
-    if (authContext.authMethod === 'api_key' && ctx.body.secret !== undefined) {
-      throw new ServiceError(403, 'SESSION_AUTH_REQUIRED', '配置通知渠道密钥需要浏览器会话认证');
-    }
+    const configObj = ctx.body.config && typeof ctx.body.config === 'object' && !Array.isArray(ctx.body.config)
+      ? (ctx.body.config as Record<string, unknown>)
+      : {};
+    assertApiKeyNotificationChannelConfigSafe(authContext, { secret: ctx.body.secret, config: configObj });
+    const accountIds = Array.isArray(ctx.body.accountIds) ? ctx.body.accountIds.map(String) : undefined;
+    for (const id of accountIds ?? []) assertApiKeyAccountAllowed(authContext, id);
     const channel = await notifications.createChannel({
       adminId: authContext.admin.id,
       name: String(ctx.body.name ?? ''),
       kind: String(ctx.body.kind ?? ''),
       enabled: ctx.body.enabled === undefined ? undefined : Boolean(ctx.body.enabled),
-      config: ctx.body.config && typeof ctx.body.config === 'object' && !Array.isArray(ctx.body.config) ? (ctx.body.config as Record<string, unknown>) : {},
+      config: configObj,
       secret: optionalString(ctx.body.secret),
       eventTypes: Array.isArray(ctx.body.eventTypes) ? ctx.body.eventTypes.map(String) : [],
-      accountIds: Array.isArray(ctx.body.accountIds) ? ctx.body.accountIds.map(String) : undefined,
+      accountIds,
       quietHours: ctx.body.quietHours && typeof ctx.body.quietHours === 'object' && !Array.isArray(ctx.body.quietHours) ? (ctx.body.quietHours as import('./notification-domain.js').NotificationQuietHours) : undefined,
       requestId: ctx.requestId,
       traceId: ctx.traceId,
@@ -1179,18 +1185,25 @@ async function dispatch(runtime: AppRuntime, ctx: RequestContext, response: Serv
   }
   const notificationChannelMatch = ctx.path.match(/^\/api\/v1\/notifications\/channels\/([^/]+)$/);
   if (notificationChannelMatch && ctx.method === 'PATCH') {
-    if (authContext.authMethod === 'api_key' && ctx.body.secret !== undefined) {
-      throw new ServiceError(403, 'SESSION_AUTH_REQUIRED', '修改或清空通知渠道密钥需要浏览器会话认证');
-    }
+    const channelId = decodeURIComponent(notificationChannelMatch[1]);
+    const configObj = ctx.body.config && typeof ctx.body.config === 'object' && !Array.isArray(ctx.body.config)
+      ? (ctx.body.config as Record<string, unknown>)
+      : undefined;
+    const existingChannel = authContext.authMethod === 'api_key'
+      ? await notifications.getChannel(authContext.admin.id, channelId)
+      : undefined;
+    assertApiKeyNotificationChannelConfigSafe(authContext, { secret: ctx.body.secret, config: configObj, existingChannel });
+    const accountIds = ctx.body.accountIds === null ? null : Array.isArray(ctx.body.accountIds) ? ctx.body.accountIds.map(String) : undefined;
+    for (const id of accountIds ?? []) assertApiKeyAccountAllowed(authContext, id);
     const channel = await notifications.updateChannel({
       adminId: authContext.admin.id,
-      channelId: decodeURIComponent(notificationChannelMatch[1]),
+      channelId,
       name: ctx.body.name === undefined ? undefined : String(ctx.body.name),
       enabled: ctx.body.enabled === undefined ? undefined : Boolean(ctx.body.enabled),
-      config: ctx.body.config && typeof ctx.body.config === 'object' && !Array.isArray(ctx.body.config) ? (ctx.body.config as Record<string, unknown>) : undefined,
+      config: configObj,
       secret: ctx.body.secret === null ? null : optionalString(ctx.body.secret),
       eventTypes: Array.isArray(ctx.body.eventTypes) ? ctx.body.eventTypes.map(String) : undefined,
-      accountIds: ctx.body.accountIds === null ? null : Array.isArray(ctx.body.accountIds) ? ctx.body.accountIds.map(String) : undefined,
+      accountIds,
       quietHours: ctx.body.quietHours === null ? null : ctx.body.quietHours && typeof ctx.body.quietHours === 'object' && !Array.isArray(ctx.body.quietHours) ? (ctx.body.quietHours as import('./notification-domain.js').NotificationQuietHours) : undefined,
       requestId: ctx.requestId,
       traceId: ctx.traceId,
@@ -1256,7 +1269,10 @@ async function dispatch(runtime: AppRuntime, ctx: RequestContext, response: Serv
 
   if (ctx.path === '/api/v1/market/rules' && ctx.method === 'GET') {
     const enabled = ctx.query.enabled === undefined ? undefined : ctx.query.enabled === 'true';
-    const items = await market.listRules(authContext.admin.id, { enabled });
+    const rawItems = await market.listRules(authContext.admin.id, { enabled });
+    const items = authContext.authMethod === 'api_key' && authContext.restrictedAccountIds
+      ? rawItems.filter((rule) => !rule.monitorAccountId || authContext.restrictedAccountIds!.has(rule.monitorAccountId))
+      : rawItems;
     return { statusCode: 200, body: success(ctx, { items }).body };
   }
   if (ctx.path === '/api/v1/market/rules' && ctx.method === 'POST') {
@@ -1292,21 +1308,36 @@ async function dispatch(runtime: AppRuntime, ctx: RequestContext, response: Serv
   }
   const marketRuleRunMatch = ctx.path.match(/^\/api\/v1\/market\/rules\/([^/]+)\/run-now$/);
   if (marketRuleRunMatch && ctx.method === 'POST') {
-    const summary = await market.runRuleNow(authContext.admin.id, decodeURIComponent(marketRuleRunMatch[1]), { skipGap: true });
+    const ruleId = decodeURIComponent(marketRuleRunMatch[1]);
+    if (authContext.authMethod === 'api_key' && authContext.restrictedAccountIds) {
+      const existingRule = await market.getRule(authContext.admin.id, ruleId);
+      if (existingRule?.monitorAccountId) assertApiKeyAccountAllowed(authContext, existingRule.monitorAccountId);
+    }
+    const summary = await market.runRuleNow(authContext.admin.id, ruleId, { skipGap: true });
     return { statusCode: 200, body: success(ctx, { summary }).body };
   }
   const marketRuleBenchmarkMatch = ctx.path.match(/^\/api\/v1\/market\/rules\/([^/]+)\/benchmark$/);
   if (marketRuleBenchmarkMatch && ctx.method === 'GET') {
-    const result = await market.getRuleBenchmarks(authContext.admin.id, decodeURIComponent(marketRuleBenchmarkMatch[1]));
+    const ruleId = decodeURIComponent(marketRuleBenchmarkMatch[1]);
+    if (authContext.authMethod === 'api_key' && authContext.restrictedAccountIds) {
+      const existingRule = await market.getRule(authContext.admin.id, ruleId);
+      if (existingRule?.monitorAccountId) assertApiKeyAccountAllowed(authContext, existingRule.monitorAccountId);
+    }
+    const result = await market.getRuleBenchmarks(authContext.admin.id, ruleId);
     return { statusCode: 200, body: success(ctx, result).body };
   }
   const marketRuleMatch = ctx.path.match(/^\/api\/v1\/market\/rules\/([^/]+)$/);
   if (marketRuleMatch && ctx.method === 'PATCH') {
+    const ruleId = decodeURIComponent(marketRuleMatch[1]);
+    if (authContext.authMethod === 'api_key' && authContext.restrictedAccountIds) {
+      const existingRule = await market.getRule(authContext.admin.id, ruleId);
+      if (existingRule?.monitorAccountId) assertApiKeyAccountAllowed(authContext, existingRule.monitorAccountId);
+    }
     const monitorAccountId = ctx.body.monitorAccountId === null ? null : optionalString(ctx.body.monitorAccountId);
     if (typeof monitorAccountId === 'string') assertApiKeyAccountAllowed(authContext, monitorAccountId);
     const rule = await market.updateRule({
       adminId: authContext.admin.id,
-      ruleId: decodeURIComponent(marketRuleMatch[1]),
+      ruleId,
       monitorAccountId,
       name: ctx.body.name === undefined ? undefined : String(ctx.body.name),
       enabled: ctx.body.enabled === undefined ? undefined : Boolean(ctx.body.enabled),
@@ -1333,7 +1364,12 @@ async function dispatch(runtime: AppRuntime, ctx: RequestContext, response: Serv
     return { statusCode: 200, body: success(ctx, { rule }).body };
   }
   if (marketRuleMatch && ctx.method === 'DELETE') {
-    await market.deleteRule({ adminId: authContext.admin.id, ruleId: decodeURIComponent(marketRuleMatch[1]), requestId: ctx.requestId, traceId: ctx.traceId });
+    const ruleId = decodeURIComponent(marketRuleMatch[1]);
+    if (authContext.authMethod === 'api_key' && authContext.restrictedAccountIds) {
+      const existingRule = await market.getRule(authContext.admin.id, ruleId);
+      if (existingRule?.monitorAccountId) assertApiKeyAccountAllowed(authContext, existingRule.monitorAccountId);
+    }
+    await market.deleteRule({ adminId: authContext.admin.id, ruleId, requestId: ctx.requestId, traceId: ctx.traceId });
     return { statusCode: 200, body: success(ctx, { deleted: true }).body };
   }
   if (ctx.path === '/api/v1/market/search' && ctx.method === 'POST') {
@@ -1394,11 +1430,18 @@ async function dispatch(runtime: AppRuntime, ctx: RequestContext, response: Serv
   }
   const marketDealInquireMatch = ctx.path.match(/^\/api\/v1\/market\/deals\/([^/]+)\/inquire$/);
   if (marketDealInquireMatch && ctx.method === 'POST') {
+    const dealId = decodeURIComponent(marketDealInquireMatch[1]);
     const accountId = optionalString(ctx.body.accountId);
-    if (accountId) assertApiKeyAccountAllowed(authContext, accountId);
+    if (accountId) {
+      assertApiKeyAccountAllowed(authContext, accountId);
+    } else if (authContext.authMethod === 'api_key' && authContext.restrictedAccountIds) {
+      const existingDeal = await market.getDealEvent(authContext.admin.id, dealId);
+      const existingRule = existingDeal ? await market.getRule(authContext.admin.id, existingDeal.ruleId) : undefined;
+      if (existingRule?.monitorAccountId) assertApiKeyAccountAllowed(authContext, existingRule.monitorAccountId);
+    }
     const result = await market.inquireDeal({
       adminId: authContext.admin.id,
-      dealId: decodeURIComponent(marketDealInquireMatch[1]),
+      dealId,
       accountId,
       message: optionalString(ctx.body.message),
       triggerSource: authContext.authMethod === 'api_key' ? 'mcp_hermes' : 'manual_ui',
@@ -1409,11 +1452,12 @@ async function dispatch(runtime: AppRuntime, ctx: RequestContext, response: Serv
   }
   if (ctx.path === '/api/v1/market/inquiries' && ctx.method === 'GET') {
     const limit = ctx.query.limit === undefined ? undefined : Number(ctx.query.limit);
-    const items = await market.listInquireLogs(authContext.admin.id, {
+    const rawItems = await market.listInquireLogs(authContext.admin.id, {
       ruleId: optionalString(ctx.query.ruleId),
       dealEventId: optionalString(ctx.query.dealEventId),
       limit: Number.isFinite(limit) ? limit : undefined,
     });
+    const items = filterByApiKeyAccounts(authContext, rawItems);
     return { statusCode: 200, body: success(ctx, { items }).body };
   }
   const marketDealConvertMatch = ctx.path.match(/^\/api\/v1\/market\/deals\/([^/]+)\/convert-to-product-draft$/);
@@ -1449,12 +1493,15 @@ async function dispatch(runtime: AppRuntime, ctx: RequestContext, response: Serv
     const accountId = optionalString(ctx.query.accountId);
     if (accountId) assertApiKeyAccountAllowed(authContext, accountId);
     const limit = ctx.query.limit === undefined ? undefined : Number(ctx.query.limit);
-    const items = await opsRiskPricing.listBuyerRisk(authContext.admin.id, {
+    const rawItems = await opsRiskPricing.listBuyerRisk(authContext.admin.id, {
       accountId,
       riskLevel: optionalString(ctx.query.riskLevel) as BuyerRiskLevel | undefined,
       q: optionalString(ctx.query.q),
       limit: Number.isFinite(limit) ? limit : undefined,
     });
+    const items = authContext.authMethod === 'api_key' && authContext.restrictedAccountIds
+      ? rawItems.filter((entry) => !entry.accountId || authContext.restrictedAccountIds!.has(entry.accountId))
+      : rawItems;
     return { statusCode: 200, body: success(ctx, { items }).body };
   }
   if (ctx.path === '/api/v1/ops/buyer-risk' && ctx.method === 'POST') {
@@ -1478,9 +1525,14 @@ async function dispatch(runtime: AppRuntime, ctx: RequestContext, response: Serv
   }
   const buyerRiskMatch = ctx.path.match(/^\/api\/v1\/ops\/buyer-risk\/([^/]+)$/);
   if (buyerRiskMatch && ctx.method === 'PATCH') {
+    const entryId = decodeURIComponent(buyerRiskMatch[1]);
+    if (authContext.authMethod === 'api_key' && authContext.restrictedAccountIds) {
+      const existing = await opsRiskPricing.getBuyerRiskEntry(authContext.admin.id, entryId);
+      if (existing?.accountId) assertApiKeyAccountAllowed(authContext, existing.accountId);
+    }
     const entry = await opsRiskPricing.updateBuyerRisk({
       adminId: authContext.admin.id,
-      entryId: decodeURIComponent(buyerRiskMatch[1]),
+      entryId,
       buyerNickname: ctx.body.buyerNickname === null ? null : optionalString(ctx.body.buyerNickname),
       riskLevel: optionalString(ctx.body.riskLevel),
       blockAutoDelivery: ctx.body.blockAutoDelivery === undefined ? undefined : Boolean(ctx.body.blockAutoDelivery),
@@ -1493,7 +1545,12 @@ async function dispatch(runtime: AppRuntime, ctx: RequestContext, response: Serv
     return { statusCode: 200, body: success(ctx, { entry }).body };
   }
   if (buyerRiskMatch && ctx.method === 'DELETE') {
-    const deleted = await opsRiskPricing.deleteBuyerRisk(authContext.admin.id, decodeURIComponent(buyerRiskMatch[1]), ctx.requestId, ctx.traceId);
+    const entryId = decodeURIComponent(buyerRiskMatch[1]);
+    if (authContext.authMethod === 'api_key' && authContext.restrictedAccountIds) {
+      const existing = await opsRiskPricing.getBuyerRiskEntry(authContext.admin.id, entryId);
+      if (existing?.accountId) assertApiKeyAccountAllowed(authContext, existing.accountId);
+    }
+    const deleted = await opsRiskPricing.deleteBuyerRisk(authContext.admin.id, entryId, ctx.requestId, ctx.traceId);
     return { statusCode: 200, body: success(ctx, deleted).body };
   }
   const productPricingMatch = ctx.path.match(/^\/api\/v1\/products\/([^/]+)\/pricing-policy$/);
@@ -1537,9 +1594,9 @@ async function dispatch(runtime: AppRuntime, ctx: RequestContext, response: Serv
       cadence: optionalString(ctx.body.cadence),
       sendHour: ctx.body.sendHour === undefined ? undefined : Number(ctx.body.sendHour),
       sendMinute: ctx.body.sendMinute === undefined ? undefined : Number(ctx.body.sendMinute),
-      weekday: ctx.body.weekday === undefined ? undefined : Number(ctx.body.weekday),
+      weekday: ctx.body.weekday === undefined || ctx.body.weekday === null ? undefined : Number(ctx.body.weekday),
       timezone: optionalString(ctx.body.timezone),
-      accountIds,
+      accountIds: accountIds ?? (authContext.authMethod === 'api_key' && authContext.restrictedAccountIds ? [...authContext.restrictedAccountIds] : undefined),
       staleDaysThreshold: ctx.body.staleDaysThreshold === undefined ? undefined : Number(ctx.body.staleDaysThreshold),
       lowStockThreshold: ctx.body.lowStockThreshold === undefined ? undefined : Number(ctx.body.lowStockThreshold),
       requestId: ctx.requestId,
@@ -1549,11 +1606,16 @@ async function dispatch(runtime: AppRuntime, ctx: RequestContext, response: Serv
   }
   const digestScheduleMatch = ctx.path.match(/^\/api\/v1\/ops\/digests\/schedules\/([^/]+)$/);
   if (digestScheduleMatch && ctx.method === 'PATCH') {
+    const scheduleId = decodeURIComponent(digestScheduleMatch[1]);
+    if (authContext.authMethod === 'api_key' && authContext.restrictedAccountIds) {
+      const existingSchedule = await opsDigest.getSchedule(authContext.admin.id, scheduleId);
+      for (const id of existingSchedule?.accountIds ?? []) assertApiKeyAccountAllowed(authContext, id);
+    }
     const accountIds = ctx.body.accountIds === null ? null : Array.isArray(ctx.body.accountIds) ? ctx.body.accountIds.map(String) : undefined;
     for (const id of accountIds ?? []) assertApiKeyAccountAllowed(authContext, id);
     const schedule = await opsDigest.updateSchedule({
       adminId: authContext.admin.id,
-      scheduleId: decodeURIComponent(digestScheduleMatch[1]),
+      scheduleId,
       name: ctx.body.name === undefined ? undefined : String(ctx.body.name),
       enabled: ctx.body.enabled === undefined ? undefined : Boolean(ctx.body.enabled),
       cadence: optionalString(ctx.body.cadence),
@@ -1570,14 +1632,25 @@ async function dispatch(runtime: AppRuntime, ctx: RequestContext, response: Serv
     return { statusCode: 200, body: success(ctx, { schedule }).body };
   }
   if (digestScheduleMatch && ctx.method === 'DELETE') {
-    const deleted = await opsDigest.deleteSchedule(authContext.admin.id, decodeURIComponent(digestScheduleMatch[1]), ctx.requestId, ctx.traceId);
+    const scheduleId = decodeURIComponent(digestScheduleMatch[1]);
+    if (authContext.authMethod === 'api_key' && authContext.restrictedAccountIds) {
+      const existingSchedule = await opsDigest.getSchedule(authContext.admin.id, scheduleId);
+      for (const id of existingSchedule?.accountIds ?? []) assertApiKeyAccountAllowed(authContext, id);
+    }
+    const deleted = await opsDigest.deleteSchedule(authContext.admin.id, scheduleId, ctx.requestId, ctx.traceId);
     return { statusCode: 200, body: success(ctx, deleted).body };
   }
   const digestSendNowMatch = ctx.path.match(/^\/api\/v1\/ops\/digests\/schedules\/([^/]+)\/send-now$/);
   if (digestSendNowMatch && ctx.method === 'POST') {
+    const scheduleId = decodeURIComponent(digestSendNowMatch[1]);
+    if (authContext.authMethod === 'api_key' && authContext.restrictedAccountIds) {
+      const existingSchedule = await opsDigest.getSchedule(authContext.admin.id, scheduleId);
+      for (const id of existingSchedule?.accountIds ?? []) assertApiKeyAccountAllowed(authContext, id);
+    }
     const run = await opsDigest.sendDigestNow({
       adminId: authContext.admin.id,
-      scheduleId: decodeURIComponent(digestSendNowMatch[1]),
+      scheduleId,
+      accountIds: authContext.authMethod === 'api_key' && authContext.restrictedAccountIds ? [...authContext.restrictedAccountIds] : undefined,
       requestId: ctx.requestId,
       traceId: ctx.traceId,
     });
@@ -1588,7 +1661,7 @@ async function dispatch(runtime: AppRuntime, ctx: RequestContext, response: Serv
     for (const id of accountIds ?? []) assertApiKeyAccountAllowed(authContext, id);
     const preview = await opsDigest.previewDigest({
       adminId: authContext.admin.id,
-      accountIds,
+      accountIds: accountIds ?? (authContext.authMethod === 'api_key' && authContext.restrictedAccountIds ? [...authContext.restrictedAccountIds] : undefined),
       windowHours: ctx.body.windowHours === undefined ? undefined : Number(ctx.body.windowHours),
       staleDaysThreshold: ctx.body.staleDaysThreshold === undefined ? undefined : Number(ctx.body.staleDaysThreshold),
       lowStockThreshold: ctx.body.lowStockThreshold === undefined ? undefined : Number(ctx.body.lowStockThreshold),
@@ -1601,7 +1674,7 @@ async function dispatch(runtime: AppRuntime, ctx: RequestContext, response: Serv
     for (const id of accountIds ?? []) assertApiKeyAccountAllowed(authContext, id);
     const run = await opsDigest.sendDigestNow({
       adminId: authContext.admin.id,
-      accountIds,
+      accountIds: accountIds ?? (authContext.authMethod === 'api_key' && authContext.restrictedAccountIds ? [...authContext.restrictedAccountIds] : undefined),
       windowHours: ctx.body.windowHours === undefined ? undefined : Number(ctx.body.windowHours),
       staleDaysThreshold: ctx.body.staleDaysThreshold === undefined ? undefined : Number(ctx.body.staleDaysThreshold),
       lowStockThreshold: ctx.body.lowStockThreshold === undefined ? undefined : Number(ctx.body.lowStockThreshold),
@@ -1619,7 +1692,7 @@ async function dispatch(runtime: AppRuntime, ctx: RequestContext, response: Serv
     const accountId = optionalString(ctx.query.accountId);
     if (accountId) assertApiKeyAccountAllowed(authContext, accountId);
     const items = await opsDigest.listCouponStockStatuses(authContext.admin.id, {
-      accountIds: accountId ? [accountId] : undefined,
+      accountIds: accountId ? [accountId] : (authContext.authMethod === 'api_key' && authContext.restrictedAccountIds ? [...authContext.restrictedAccountIds] : undefined),
     });
     return { statusCode: 200, body: success(ctx, { items }).body };
   }
@@ -1629,6 +1702,7 @@ async function dispatch(runtime: AppRuntime, ctx: RequestContext, response: Serv
     const result = await opsDigest.checkAndNotifyLowStock({
       adminId: authContext.admin.id,
       accountId,
+      accountIds: !accountId && authContext.authMethod === 'api_key' && authContext.restrictedAccountIds ? [...authContext.restrictedAccountIds] : undefined,
     });
     return { statusCode: 200, body: success(ctx, result).body };
   }
@@ -1717,6 +1791,7 @@ async function dispatch(runtime: AppRuntime, ctx: RequestContext, response: Serv
     if (accountId) assertApiKeyAccountAllowed(authContext, accountId);
     const result = await opsLedger.recomputeOrders(authContext.admin.id, {
       accountId,
+      accountIds: !accountId && authContext.authMethod === 'api_key' && authContext.restrictedAccountIds ? [...authContext.restrictedAccountIds] : undefined,
       forceOverride: ctx.body.forceOverride === true,
     });
     return { statusCode: 200, body: success(ctx, result).body };
@@ -1727,6 +1802,7 @@ async function dispatch(runtime: AppRuntime, ctx: RequestContext, response: Serv
     const limit = ctx.query.limit === undefined ? undefined : Number(ctx.query.limit);
     const items = await opsLedger.listOrderLedger(authContext.admin.id, {
       accountId,
+      accountIds: !accountId && authContext.authMethod === 'api_key' && authContext.restrictedAccountIds ? [...authContext.restrictedAccountIds] : undefined,
       goodsKind: optionalString(ctx.query.goodsKind),
       from: optionalString(ctx.query.from),
       to: optionalString(ctx.query.to),
@@ -1739,6 +1815,7 @@ async function dispatch(runtime: AppRuntime, ctx: RequestContext, response: Serv
     const entry = await opsLedger.patchOrderLedger({
       adminId: authContext.admin.id,
       orderId: decodeURIComponent(orderLedgerPatchMatch[1]),
+      allowedAccountIds: authContext.authMethod === 'api_key' ? authContext.restrictedAccountIds : undefined,
       goodsKind: optionalString(ctx.body.goodsKind),
       refundMinor: ctx.body.refundMinor === undefined ? undefined : Number(ctx.body.refundMinor),
       itemCostMinor: ctx.body.itemCostMinor === undefined ? undefined : Number(ctx.body.itemCostMinor),
@@ -1757,6 +1834,7 @@ async function dispatch(runtime: AppRuntime, ctx: RequestContext, response: Serv
     const summary = await opsLedger.getProfitSummary({
       adminId: authContext.admin.id,
       accountId,
+      accountIds: !accountId && authContext.authMethod === 'api_key' && authContext.restrictedAccountIds ? [...authContext.restrictedAccountIds] : undefined,
       goodsKind: optionalString(ctx.query.goodsKind),
       from: optionalString(ctx.query.from),
       to: optionalString(ctx.query.to),
@@ -1766,7 +1844,12 @@ async function dispatch(runtime: AppRuntime, ctx: RequestContext, response: Serv
   if (ctx.path === '/api/v1/ops/ledger/inventory-aging' && ctx.method === 'GET') {
     const accountId = optionalString(ctx.query.accountId);
     if (accountId) assertApiKeyAccountAllowed(authContext, accountId);
-    const aging = await opsLedger.getInventoryAging(authContext.admin.id, accountId);
+    const aging = await opsLedger.getInventoryAging(
+      authContext.admin.id,
+      accountId,
+      undefined,
+      !accountId && authContext.authMethod === 'api_key' && authContext.restrictedAccountIds ? [...authContext.restrictedAccountIds] : undefined,
+    );
     return { statusCode: 200, body: success(ctx, { aging }).body };
   }
   if (ctx.path === '/api/v1/ops/ledger/export.csv' && ctx.method === 'GET') {
@@ -1774,6 +1857,7 @@ async function dispatch(runtime: AppRuntime, ctx: RequestContext, response: Serv
     if (accountId) assertApiKeyAccountAllowed(authContext, accountId);
     const csv = await opsLedger.exportCsv(authContext.admin.id, {
       accountId,
+      accountIds: !accountId && authContext.authMethod === 'api_key' && authContext.restrictedAccountIds ? [...authContext.restrictedAccountIds] : undefined,
       goodsKind: optionalString(ctx.query.goodsKind),
       from: optionalString(ctx.query.from),
       to: optionalString(ctx.query.to),
@@ -1818,33 +1902,43 @@ async function dispatch(runtime: AppRuntime, ctx: RequestContext, response: Serv
   if (ctx.path === '/api/v1/ops/growth/diagnostics' && ctx.method === 'GET') {
     const accountId = optionalString(ctx.query.accountId);
     if (accountId) assertApiKeyAccountAllowed(authContext, accountId);
-    const result = await opsGrowth.scanDiagnostics({ adminId: authContext.admin.id, accountId, enqueueSuggestions: false });
+    const result = await opsGrowth.scanDiagnostics({
+      adminId: authContext.admin.id,
+      accountId,
+      accountIds: !accountId && authContext.authMethod === 'api_key' && authContext.restrictedAccountIds ? [...authContext.restrictedAccountIds] : undefined,
+      enqueueSuggestions: false,
+    });
     return { statusCode: 200, body: success(ctx, result).body };
   }
   if (ctx.path === '/api/v1/ops/growth/diagnostics/scan' && ctx.method === 'POST') {
     const accountId = optionalString(ctx.body.accountId);
     if (accountId) assertApiKeyAccountAllowed(authContext, accountId);
-    const result = await opsGrowth.scanDiagnostics({ adminId: authContext.admin.id, accountId, enqueueSuggestions: true });
+    const result = await opsGrowth.scanDiagnostics({
+      adminId: authContext.admin.id,
+      accountId,
+      accountIds: !accountId && authContext.authMethod === 'api_key' && authContext.restrictedAccountIds ? [...authContext.restrictedAccountIds] : undefined,
+      enqueueSuggestions: true,
+    });
     return { statusCode: 200, body: success(ctx, result).body };
   }
   if (ctx.path === '/api/v1/ops/growth/jobs' && ctx.method === 'GET') {
     const accountId = optionalString(ctx.query.accountId);
     if (accountId) assertApiKeyAccountAllowed(authContext, accountId);
     const limit = ctx.query.limit === undefined ? undefined : Number(ctx.query.limit);
-    const items = await opsGrowth.listJobs(authContext.admin.id, {
+    const rawItems = await opsGrowth.listJobs(authContext.admin.id, {
       accountId,
       status: optionalString(ctx.query.status) as ListingActionJobStatus | undefined,
       actionKind: optionalString(ctx.query.actionKind) as ListingActionKind | undefined,
       limit: Number.isFinite(limit) ? limit : undefined,
     });
+    const items = filterByApiKeyAccounts(authContext, rawItems);
     return { statusCode: 200, body: success(ctx, { items }).body };
   }
   const growthJobActionMatch = ctx.path.match(/^\/api\/v1\/ops\/growth\/jobs\/([^/]+)\/(approve|reject)$/);
   if (growthJobActionMatch && ctx.method === 'POST') {
     const jobId = decodeURIComponent(growthJobActionMatch[1]);
     if (authContext.authMethod === 'api_key' && authContext.restrictedAccountIds) {
-      const jobs = await opsGrowth.listJobs(authContext.admin.id, { limit: 200 });
-      const targetJob = jobs.find((item) => item.id === jobId);
+      const targetJob = await opsGrowth.getJob(authContext.admin.id, jobId);
       if (targetJob) assertApiKeyAccountAllowed(authContext, targetJob.accountId);
     }
     const job = growthJobActionMatch[2] === 'approve'
@@ -1942,6 +2036,7 @@ async function dispatch(runtime: AppRuntime, ctx: RequestContext, response: Serv
   const autoReplyRunDetailMatch = ctx.path.match(/^\/api\/v1\/auto-reply\/runs\/([^/]+)$/);
   if (autoReplyRunDetailMatch && ctx.method === 'GET') {
     const detail = await runtime.autoReplyActivity.detail({ adminId: authContext.admin.id, runId: decodeURIComponent(autoReplyRunDetailMatch[1]) });
+    assertApiKeyAccountAllowed(authContext, detail.run.accountId);
     return { statusCode: 200, body: success(ctx, detail).body };
   }
 
@@ -2415,8 +2510,7 @@ async function dispatch(runtime: AppRuntime, ctx: RequestContext, response: Serv
   const riskNotificationMatch = ctx.path.match(/^\/api\/v1\/accounts\/risk-notifications\/([0-9a-f-]+)\/read$/i);
   if (riskNotificationMatch && ctx.method === 'POST') {
     if (authContext.authMethod === 'api_key' && authContext.restrictedAccountIds) {
-      const notificationsList = await store.listRiskNotifications(authContext.admin.id);
-      const target = notificationsList.find((item) => item.id === riskNotificationMatch[1]);
+      const target = await store.getRiskNotification(authContext.admin.id, riskNotificationMatch[1]);
       if (target) assertApiKeyAccountAllowed(authContext, target.accountId);
     }
     return mutation(runtime, ctx, authContext, undefined, async () => success(ctx, { acknowledged: await store.acknowledgeRiskNotification(authContext.admin.id, riskNotificationMatch[1]) }));
@@ -2512,6 +2606,10 @@ async function dispatch(runtime: AppRuntime, ctx: RequestContext, response: Serv
   if (workspaceConfirmationMatch) {
     const runId = decodeURIComponent(workspaceConfirmationMatch[1]);
     const action = workspaceConfirmationMatch[2];
+    if (authContext.authMethod === 'api_key' && authContext.restrictedAccountIds) {
+      const existingRun = await workspace.getRun({ adminId: authContext.admin.id, runId });
+      assertApiKeyAccountAllowed(authContext, existingRun.accountId);
+    }
     if (action === 'confirmation' && ctx.method === 'GET') return { statusCode: 200, body: success(ctx, await workspace.getConfirmation({ adminId: authContext.admin.id, runId })).body };
     if (action === 'cancel-active' && ctx.method === 'POST') return mutation(runtime, ctx, authContext, undefined, async () => success(ctx, await workspace.cancelActiveRun({ adminId: authContext.admin.id, runId, requestId: ctx.requestId, traceId: ctx.traceId })));
     if (action === 'confirm' && ctx.method === 'POST') return mutation(runtime, ctx, authContext, undefined, async () => {
@@ -2535,6 +2633,10 @@ async function dispatch(runtime: AppRuntime, ctx: RequestContext, response: Serv
   const workspaceRunMatch = ctx.path.match(/^\/api\/v1\/workspace\/runs\/([^/]+)(?:\/events)?$/);
   if (workspaceRunMatch && ctx.method === 'GET') {
     const runId = decodeURIComponent(workspaceRunMatch[1]);
+    if (authContext.authMethod === 'api_key' && authContext.restrictedAccountIds) {
+      const existingRun = await workspace.getRun({ adminId: authContext.admin.id, runId });
+      assertApiKeyAccountAllowed(authContext, existingRun.accountId);
+    }
     if (ctx.path.endsWith('/events')) {
       const after = Number(ctx.query.after ?? 0);
       return { statusCode: 200, body: success(ctx, { items: await workspace.listEvents({ adminId: authContext.admin.id, runId, afterSequence: Number.isFinite(after) ? after : 0 }) }).body };
@@ -2548,7 +2650,14 @@ async function dispatch(runtime: AppRuntime, ctx: RequestContext, response: Serv
     return { statusCode: 200, body: success(ctx, { ...page, items, total: authContext.restrictedAccountIds ? items.length : page.total }).body };
   }
   if (ctx.path === '/api/v1/orders/refresh' && ctx.method === 'POST') {
-    const accountId = optionalString(ctx.body.accountId);
+    let accountId = optionalString(ctx.body.accountId);
+    if (!accountId && authContext.authMethod === 'api_key' && authContext.restrictedAccountIds) {
+      if (authContext.restrictedAccountIds.size === 1) {
+        accountId = [...authContext.restrictedAccountIds][0];
+      } else {
+        throw new ServiceError(422, 'VALIDATION_FAILED', 'accountId is required for restricted api key');
+      }
+    }
     return mutation(runtime, ctx, authContext, accountId, async () => success(ctx, await orders.refresh({ adminId: authContext.admin.id, accountId, pageSize: ctx.body.pageSize, maxPages: ctx.body.maxPages, requestId: ctx.requestId, traceId: ctx.traceId })));
   }
   const orderActionMatch = ctx.path.match(/^\/api\/v1\/orders\/([^/]+)\/(delivery-preview|deliver|cancel|retry)$/);

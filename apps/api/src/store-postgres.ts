@@ -23,6 +23,7 @@ import { DEFAULT_AUTO_REPLY_AGENT_CONFIG, millisecondsToSeconds } from './auto-r
 import type { PaymentEventJob } from './domain.js';
 
 type Row = Record<string, unknown>;
+const PG_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const PRODUCT_COUPON_BATCHES_SELECT = `(select coalesce(json_agg(json_build_object('id', cb.sequence_id, 'label', cb.label) order by binding.priority desc, binding.created_at, cb.sequence_id), '[]'::json) from coupons.coupon_bindings binding join coupons.coupon_batches cb on cb.id=binding.coupon_batch_id where binding.product_id=p.id and binding.status='active' and cb.status <> 'voided') as coupon_batches`;
 const AUTO_REPLY_PRODUCT_SELECT = `p.id,p.external_product_ref,p.title,
         coalesce(nullif(btrim(p.description), ''), nullif(btrim(p.attributes_json #>> '{xianyu,detail,summary,description}'), '')) as description,
@@ -423,6 +424,14 @@ export class PostgresStore implements Store {
       order by n.created_at desc limit 100`, [adminId]);
     return result.rows.map((row) => ({ id: String(row.alert_id), accountId: String(row.account_id), eventType: row.event_type as 'verification_required' | 'verification_cleared', createdAt: dateIso(row.created_at) }));
   }
+  async getRiskNotification(adminId: string, id: string): Promise<{ id: string; accountId: string; eventType: 'verification_required' | 'verification_cleared'; createdAt: string } | undefined> {
+    if (!PG_UUID_RE.test(id)) return undefined;
+    const result = await this.pool.query(`select n.alert_id,n.account_id,n.event_type,n.created_at from accounts.risk_notifications n
+      where n.alert_id=$2 and n.admin_id=$1 and exists(select 1 from auth.account_scopes s where s.admin_id=$1 and s.account_id=n.account_id and s.status='active')
+      limit 1`, [adminId, id]);
+    const row = result.rows[0];
+    return row ? { id: String(row.alert_id), accountId: String(row.account_id), eventType: row.event_type as 'verification_required' | 'verification_cleared', createdAt: dateIso(row.created_at) } : undefined;
+  }
   async acknowledgeRiskNotification(adminId: string, id: string): Promise<boolean> {
     const result = await this.pool.query(`update accounts.risk_notifications n set read_at=now() where n.alert_id=$2 and n.admin_id=$1 and n.read_at is null
       and exists(select 1 from auth.account_scopes s where s.admin_id=$1 and s.account_id=n.account_id and s.status='active')`, [adminId, id]);
@@ -576,6 +585,7 @@ export class PostgresStore implements Store {
     return { items: rows.rows.map((row) => this.toAutoReplyProduct(row)), total: Number(count.rows[0]?.total ?? 0), searchMode: 'catalog' };
   }
   async getProduct(adminId: string, productId: string): Promise<ProductRecord | undefined> {
+    if (!PG_UUID_RE.test(productId)) return undefined;
     const result = await this.pool.query(`select p.*, (select count(*)::int from products.product_skus sku where sku.product_id=p.id and sku.status <> 'archived') as sku_count, (select count(*)::int from products.asset_refs asset where asset.product_id=p.id and asset.status <> 'archived') as asset_count, ${PRODUCT_COUPON_BATCHES_SELECT} from products.products p where p.id=$1 and exists (select 1 from auth.account_scopes scope where scope.account_id=p.account_id and scope.admin_id=$2 and scope.status='active' and (scope.expires_at is null or scope.expires_at>now()))`, [productId, adminId]);
     if (!result.rows[0]) return undefined;
     const product = this.toProduct(result.rows[0]);
@@ -1181,6 +1191,7 @@ export class PostgresStore implements Store {
   }
 
   async deleteLocalProductDraft(input: { adminId: string; productId: string }): Promise<ProductRecord | undefined> {
+    if (!PG_UUID_RE.test(input.productId)) return undefined;
     const existing = await this.getProduct(input.adminId, input.productId);
     if (!existing) {
       const check = await this.pool.query('select account_id from products.products where id=$1', [input.productId]);

@@ -224,10 +224,10 @@ export function buildOpenApiSpec(serverUrl = '/'): Record<string, unknown> {
       },
       '/api/v1/notifications/channels': {
         get: { summary: '列出通知渠道（微工作台 / Hermes 收件箱 / Webhook）', 'x-required-scope': 'notifications:read', responses: { '200': { description: 'Channel list' } } },
-        post: { summary: '创建非敏感通知渠道（设置密钥需浏览器会话认证）', 'x-required-scope': 'notifications:write', responses: { '201': { description: 'Channel created' } } },
+        post: { summary: '创建非敏感通知渠道（设置密钥/apiBaseUrl/allowPrivateNetwork 需浏览器会话认证）', 'x-required-scope': 'notifications:write', responses: { '201': { description: 'Channel created' } } },
       },
       '/api/v1/notifications/channels/{channelId}': {
-        patch: { summary: '更新通知渠道非敏感配置或启停状态（修改密钥需浏览器会话认证）', 'x-required-scope': 'notifications:write', responses: { '200': { description: 'Channel updated' } } },
+        patch: { summary: '更新通知渠道非敏感配置或启停状态（修改密钥/apiBaseUrl/allowPrivateNetwork 需浏览器会话认证）', 'x-required-scope': 'notifications:write', responses: { '200': { description: 'Channel updated' } } },
         delete: { summary: '删除通知渠道', 'x-required-scope': 'notifications:write', responses: { '200': { description: 'Channel deleted' } } },
       },
       '/api/v1/notifications/channels/{channelId}/test': {
@@ -263,6 +263,9 @@ export function buildOpenApiSpec(serverUrl = '/'): Record<string, unknown> {
       },
       '/api/v1/market/items/{itemId}/price-history': {
         get: { summary: '查询指定商品的历史价格变动轨迹', 'x-required-scope': 'market:read', responses: { '200': { description: 'Price snapshots' } } },
+      },
+      '/api/v1/market/items/{externalItemId}/evaluate': {
+        post: { summary: '调用 AI 实时验货评估指定闲鱼商品链接或 ID', 'x-required-scope': 'market:read', responses: { '200': { description: 'AI evaluation result' } } },
       },
       '/api/v1/market/deals': {
         get: { summary: '查询低价捡漏与盯盘降价事件流', 'x-required-scope': 'market:read', responses: { '200': { description: 'Deal events' } } },

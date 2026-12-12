@@ -1,14 +1,15 @@
 import { useEffect, useState } from 'react';
-import type { ProductDetailState } from '../types';
+import type { ProductDetailState, ProductMutationError } from '../types';
 import { ProductDetailStateView } from './ProductStateView';
 
-export function ProductDetailPanel({ state, onClose, onRetry, onEdit, onDeleteDraft, deleting = false }: {
+export function ProductDetailPanel({ state, onClose, onRetry, onEdit, onDeleteDraft, deleting = false, error = null }: {
   state: ProductDetailState;
   onClose: () => void;
   onRetry: () => void;
   onEdit?: (product: NonNullable<ProductDetailState['data']>) => void;
   onDeleteDraft?: (product: NonNullable<ProductDetailState['data']>) => Promise<boolean> | boolean | void;
   deleting?: boolean;
+  error?: ProductMutationError | null;
 }) {
   const [confirmingDelete, setConfirmingDelete] = useState(false);
   const product = state.data;
@@ -46,11 +47,25 @@ export function ProductDetailPanel({ state, onClose, onRetry, onEdit, onDeleteDr
             <button className="icon-button" type="button" aria-label="关闭商品详情" onClick={onClose}>×</button>
           </div>
         </header>
+        {error && (
+          <div className="products-inline-error" role="alert" data-testid="product-detail-error">
+            {error.message}
+          </div>
+        )}
         {canDeleteDraft && confirmingDelete && product && (
           <div className="products-inline-error" role="alert" data-testid="product-delete-draft-confirm">
             <span>确认删除本地草稿「{product.title}」？此操作不可撤销（仅删除本地未发布草稿）。</span>
             <div style={{ display: 'flex', gap: '8px', marginTop: '8px' }}>
-              <button className="btn primary btn-small" type="button" data-testid="product-delete-draft-confirm-btn" disabled={deleting} onClick={() => { void onDeleteDraft?.(product); }}>
+              <button
+                className="btn primary btn-small"
+                type="button"
+                data-testid="product-delete-draft-confirm-btn"
+                disabled={deleting}
+                onClick={async () => {
+                  const deleted = await onDeleteDraft?.(product);
+                  if (deleted === false) setConfirmingDelete(false);
+                }}
+              >
                 {deleting ? '删除中...' : '确认删除'}
               </button>
               <button className="btn ghost btn-small" type="button" disabled={deleting} onClick={() => setConfirmingDelete(false)}>

@@ -1,6 +1,6 @@
 import { connectionView } from './account-connection.js';
 import { accountOverviews } from './account-overview.js';
-import { assertApiKeyAccountAllowed, filterByApiKeyAccounts } from './api-key-route-policy.js';
+import { assertApiKeyAccountAllowed, assertApiKeyNotificationChannelConfigSafe, filterByApiKeyAccounts } from './api-key-route-policy.js';
 import type { AppRuntime } from './app.js';
 import type { ProductRecord } from './domain.js';
 import type { NotificationDeliveryStatus, NotificationEventType } from './notification-domain.js';
@@ -75,6 +75,10 @@ export function createDirectMcpBackend(runtime: AppRuntime, authContext: AuthCon
       for (const accountId of input.accountIds ?? []) {
         assertApiKeyAccountAllowed(authContext, accountId);
       }
+      const existingChannel = authContext.authMethod === 'api_key'
+        ? await runtime.notifications.getChannel(adminId, input.channelId)
+        : undefined;
+      assertApiKeyNotificationChannelConfigSafe(authContext, { config: input.config, existingChannel });
       const channel = await runtime.notifications.updateChannel({
         adminId,
         channelId: input.channelId,
@@ -177,8 +181,7 @@ export function createDirectMcpBackend(runtime: AppRuntime, authContext: AuthCon
 
     async markRiskNotificationRead(input) {
       if (authContext.restrictedAccountIds) {
-        const list = await runtime.store.listRiskNotifications(adminId);
-        const target = list.find((item) => item.id === input.notificationId);
+        const target = await runtime.store.getRiskNotification(adminId, input.notificationId);
         if (target) assertApiKeyAccountAllowed(authContext, target.accountId);
       }
       return { acknowledged: await runtime.store.acknowledgeRiskNotification(adminId, input.notificationId) };
@@ -823,7 +826,11 @@ export function createDirectMcpBackend(runtime: AppRuntime, authContext: AuthCon
     },
 
     async marketListRules(input) {
-      return { items: await runtime.market.listRules(adminId, input) };
+      const rawItems = await runtime.market.listRules(adminId, input);
+      const items = authContext.restrictedAccountIds
+        ? rawItems.filter((rule) => !rule.monitorAccountId || authContext.restrictedAccountIds!.has(rule.monitorAccountId))
+        : rawItems;
+      return { items };
     },
 
     async marketUpsertRule(input) {
@@ -831,6 +838,10 @@ export function createDirectMcpBackend(runtime: AppRuntime, authContext: AuthCon
       const minPriceMinor = input.minPriceYuan !== undefined ? Math.round(input.minPriceYuan * 100) : undefined;
       const maxPriceMinor = input.maxPriceYuan !== undefined ? Math.round(input.maxPriceYuan * 100) : undefined;
       if (input.ruleId) {
+        if (authContext.restrictedAccountIds) {
+          const existingRule = await runtime.market.getRule(adminId, input.ruleId);
+          if (existingRule?.monitorAccountId) assertApiKeyAccountAllowed(authContext, existingRule.monitorAccountId);
+        }
         const rule = await runtime.market.updateRule({
           adminId,
           ruleId: input.ruleId,
@@ -890,11 +901,19 @@ export function createDirectMcpBackend(runtime: AppRuntime, authContext: AuthCon
     },
 
     async marketDeleteRule(input) {
+      if (authContext.restrictedAccountIds) {
+        const existingRule = await runtime.market.getRule(adminId, input.ruleId);
+        if (existingRule?.monitorAccountId) assertApiKeyAccountAllowed(authContext, existingRule.monitorAccountId);
+      }
       await runtime.market.deleteRule({ adminId, ruleId: input.ruleId, requestId, traceId });
       return { deleted: true };
     },
 
     async marketRunRuleNow(input) {
+      if (authContext.restrictedAccountIds) {
+        const existingRule = await runtime.market.getRule(adminId, input.ruleId);
+        if (existingRule?.monitorAccountId) assertApiKeyAccountAllowed(authContext, existingRule.monitorAccountId);
+      }
       return { summary: await runtime.market.runRuleNow(adminId, input.ruleId, { skipGap: true }) };
     },
 
@@ -903,6 +922,10 @@ export function createDirectMcpBackend(runtime: AppRuntime, authContext: AuthCon
     },
 
     async marketGetBenchmark(input) {
+      if (authContext.restrictedAccountIds) {
+        const existingRule = await runtime.market.getRule(adminId, input.ruleId);
+        if (existingRule?.monitorAccountId) assertApiKeyAccountAllowed(authContext, existingRule.monitorAccountId);
+      }
       return runtime.market.getRuleBenchmarks(adminId, input.ruleId);
     },
 
@@ -928,7 +951,13 @@ export function createDirectMcpBackend(runtime: AppRuntime, authContext: AuthCon
     },
 
     async marketInquireDeal(input) {
-      if (input.accountId) assertApiKeyAccountAllowed(authContext, input.accountId);
+      if (input.accountId) {
+        assertApiKeyAccountAllowed(authContext, input.accountId);
+      } else if (authContext.restrictedAccountIds) {
+        const existingDeal = await runtime.market.getDealEvent(adminId, input.dealId);
+        const existingRule = existingDeal ? await runtime.market.getRule(adminId, existingDeal.ruleId) : undefined;
+        if (existingRule?.monitorAccountId) assertApiKeyAccountAllowed(authContext, existingRule.monitorAccountId);
+      }
       return runtime.market.inquireDeal({
         adminId,
         dealId: input.dealId,
@@ -979,14 +1008,16 @@ export function createDirectMcpBackend(runtime: AppRuntime, authContext: AuthCon
     // ---- Ops Center ----
     async opsListBuyerRisk(input) {
       if (input.accountId) assertApiKeyAccountAllowed(authContext, input.accountId);
-      return {
-        items: await runtime.opsRiskPricing.listBuyerRisk(adminId, {
-          accountId: input.accountId,
-          riskLevel: input.riskLevel as import('./ops-domain.js').BuyerRiskLevel | undefined,
-          q: input.q,
-          limit: input.limit,
-        }),
-      };
+      const rawItems = await runtime.opsRiskPricing.listBuyerRisk(adminId, {
+        accountId: input.accountId,
+        riskLevel: input.riskLevel as import('./ops-domain.js').BuyerRiskLevel | undefined,
+        q: input.q,
+        limit: input.limit,
+      });
+      const items = authContext.restrictedAccountIds
+        ? rawItems.filter((entry) => !entry.accountId || authContext.restrictedAccountIds!.has(entry.accountId))
+        : rawItems;
+      return { items };
     },
 
     async opsUpsertBuyerRisk(input) {
@@ -1009,6 +1040,10 @@ export function createDirectMcpBackend(runtime: AppRuntime, authContext: AuthCon
     },
 
     async opsDeleteBuyerRisk(input) {
+      if (authContext.restrictedAccountIds) {
+        const existing = await runtime.opsRiskPricing.getBuyerRiskEntry(adminId, input.entryId);
+        if (existing?.accountId) assertApiKeyAccountAllowed(authContext, existing.accountId);
+      }
       return runtime.opsRiskPricing.deleteBuyerRisk(adminId, input.entryId, requestId, traceId);
     },
 
@@ -1051,6 +1086,10 @@ export function createDirectMcpBackend(runtime: AppRuntime, authContext: AuthCon
     },
 
     async opsSendDigestNow(input) {
+      if (input.scheduleId && authContext.restrictedAccountIds) {
+        const existingSchedule = await runtime.opsDigest.getSchedule(adminId, input.scheduleId);
+        for (const id of existingSchedule?.accountIds ?? []) assertApiKeyAccountAllowed(authContext, id);
+      }
       const run = await runtime.opsDigest.sendDigestNow({
         adminId,
         scheduleId: input.scheduleId,
@@ -1069,6 +1108,10 @@ export function createDirectMcpBackend(runtime: AppRuntime, authContext: AuthCon
     async opsUpsertDigestSchedule(input) {
       for (const id of input.accountIds ?? []) assertApiKeyAccountAllowed(authContext, id);
       if (input.scheduleId) {
+        if (authContext.restrictedAccountIds) {
+          const existingSchedule = await runtime.opsDigest.getSchedule(adminId, input.scheduleId);
+          for (const id of existingSchedule?.accountIds ?? []) assertApiKeyAccountAllowed(authContext, id);
+        }
         const schedule = await runtime.opsDigest.updateSchedule({
           adminId,
           scheduleId: input.scheduleId,
@@ -1099,7 +1142,7 @@ export function createDirectMcpBackend(runtime: AppRuntime, authContext: AuthCon
         sendMinute: input.sendMinute,
         weekday: input.weekday ?? undefined,
         timezone: input.timezone,
-        accountIds: input.accountIds ?? undefined,
+        accountIds: input.accountIds ?? (authContext.restrictedAccountIds ? [...authContext.restrictedAccountIds] : undefined),
         staleDaysThreshold: input.staleDaysThreshold,
         lowStockThreshold: input.lowStockThreshold,
         requestId,
@@ -1109,6 +1152,10 @@ export function createDirectMcpBackend(runtime: AppRuntime, authContext: AuthCon
     },
 
     async opsDeleteDigestSchedule(input) {
+      if (authContext.restrictedAccountIds) {
+        const existingSchedule = await runtime.opsDigest.getSchedule(adminId, input.scheduleId);
+        for (const id of existingSchedule?.accountIds ?? []) assertApiKeyAccountAllowed(authContext, id);
+      }
       return runtime.opsDigest.deleteSchedule(adminId, input.scheduleId, requestId, traceId);
     },
 
@@ -1137,13 +1184,21 @@ export function createDirectMcpBackend(runtime: AppRuntime, authContext: AuthCon
 
     async opsGetInventoryAging(input) {
       if (input.accountId) assertApiKeyAccountAllowed(authContext, input.accountId);
-      return { aging: await runtime.opsLedger.getInventoryAging(adminId, input.accountId) };
+      return {
+        aging: await runtime.opsLedger.getInventoryAging(
+          adminId,
+          input.accountId,
+          undefined,
+          !input.accountId && authContext.restrictedAccountIds ? [...authContext.restrictedAccountIds] : undefined,
+        ),
+      };
     },
 
     async opsUpdateOrderCost(input) {
       const entry = await runtime.opsLedger.patchOrderLedger({
         adminId,
         orderId: input.orderId,
+        allowedAccountIds: authContext.restrictedAccountIds,
         goodsKind: input.goodsKind,
         refundMinor: input.refundYuan === undefined ? undefined : Math.round(input.refundYuan * 100),
         itemCostMinor: input.itemCostYuan === undefined ? undefined : Math.round(input.itemCostYuan * 100),
@@ -1176,6 +1231,7 @@ export function createDirectMcpBackend(runtime: AppRuntime, authContext: AuthCon
       if (input.accountId) assertApiKeyAccountAllowed(authContext, input.accountId);
       return runtime.opsLedger.recomputeOrders(adminId, {
         accountId: input.accountId,
+        accountIds: !input.accountId && authContext.restrictedAccountIds ? [...authContext.restrictedAccountIds] : undefined,
         forceOverride: input.forceOverride === true,
       });
     },
@@ -1213,6 +1269,7 @@ export function createDirectMcpBackend(runtime: AppRuntime, authContext: AuthCon
       return runtime.opsGrowth.scanDiagnostics({
         adminId,
         accountId: input.accountId,
+        accountIds: !input.accountId && authContext.restrictedAccountIds ? [...authContext.restrictedAccountIds] : undefined,
         enqueueSuggestions: input.enqueueSuggestions === true,
       });
     },
@@ -1230,8 +1287,7 @@ export function createDirectMcpBackend(runtime: AppRuntime, authContext: AuthCon
 
     async opsApproveListingAction(input) {
       if (authContext.restrictedAccountIds) {
-        const jobs = await runtime.opsGrowth.listJobs(adminId, { limit: 200 });
-        const target = jobs.find((item) => item.id === input.jobId);
+        const target = await runtime.opsGrowth.getJob(adminId, input.jobId);
         if (target) assertApiKeyAccountAllowed(authContext, target.accountId);
       }
       const job = await runtime.opsGrowth.approveJob({ adminId, jobId: input.jobId, requestId, traceId });
@@ -1240,8 +1296,7 @@ export function createDirectMcpBackend(runtime: AppRuntime, authContext: AuthCon
 
     async opsRejectListingAction(input) {
       if (authContext.restrictedAccountIds) {
-        const jobs = await runtime.opsGrowth.listJobs(adminId, { limit: 200 });
-        const target = jobs.find((item) => item.id === input.jobId);
+        const target = await runtime.opsGrowth.getJob(adminId, input.jobId);
         if (target) assertApiKeyAccountAllowed(authContext, target.accountId);
       }
       const job = await runtime.opsGrowth.rejectJob(adminId, input.jobId, requestId, traceId);

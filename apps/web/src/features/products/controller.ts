@@ -45,7 +45,13 @@ export function toProductsMutationError(error: unknown): ProductMutationError {
   if (status === 409 && code === 'ACCOUNT_REAUTH_REQUIRED') return { code: 'ACCOUNT_REAUTH_REQUIRED', reason: 'REAUTH', message: '闲鱼账号登录态已失效，请先重新登录账号。', retryable: false };
   if (status === 502 || code === 'XIANYU_SYNC_FAILED') return { code: 'SYNC_FAILED', message: '闲鱼商品同步失败，请稍后重试。', retryable: true };
   if (status === 403) return { code: 'FORBIDDEN', message: '当前管理员没有写入商品的权限。', retryable: false };
-  if (code === 'PRODUCT_DELETE_NOT_ALLOWED' || code === 'PRODUCT_HAS_ORDERS') return { code: 'UNKNOWN', message: error instanceof Error ? error.message : '当前商品不可删除。', retryable: false };
+  if (code === 'PRODUCT_DELETE_NOT_ALLOWED' || code === 'PRODUCT_HAS_ORDERS') {
+    const payloadMessage = typeof payload === 'object' && payload && 'message' in payload && typeof (payload as { message?: unknown }).message === 'string'
+      ? (payload as { message: string }).message
+      : '';
+    const fallback = code === 'PRODUCT_HAS_ORDERS' ? '该商品草稿已关联订单记录，无法删除。' : '仅支持删除未发布到闲鱼的本地商品草稿。';
+    return { code: 'UNKNOWN', message: payloadMessage || (error instanceof Error && error.message ? error.message : fallback), retryable: false };
+  }
   if (status === 409 || code === 'PRODUCT_VERSION_CONFLICT') return { code: 'VERSION_CONFLICT', message: '商品已被其他操作更新，请保留本地草稿后重新加载。', retryable: false };
   if (status === 422) return { code: 'VALIDATION_FAILED', message: '商品字段校验失败，请检查输入。', retryable: false };
   if (error instanceof TypeError) return { code: 'NETWORK_ERROR', message: '商品服务暂时不可用，请检查连接后重试。', retryable: true };

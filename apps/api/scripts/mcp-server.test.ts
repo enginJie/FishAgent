@@ -662,6 +662,28 @@ test('MCP Streamable HTTP & stdio cover all 8 domains (98 tools) with confirmati
       })) as { job: { status: string } };
       assert.equal(rejectedJob.job.status, 'rejected');
 
+      // Re-rejecting already-rejected job must fail with CONFLICT
+      const reReject = await client.callTool({
+        name: 'ops_reject_listing_action',
+        arguments: { jobId: growthJob.id, confirmed: true },
+      });
+      assert.equal(reReject.isError, true);
+      assert.equal((parseToolText(reReject).error as { code: string }).code, 'CONFLICT');
+
+      // ops_list_stale_listings with enqueueSuggestions=true requires confirmed=true
+      const staleEnqueueNoConfirm = await client.callTool({
+        name: 'ops_list_stale_listings',
+        arguments: { accountId: acc1.id, enqueueSuggestions: true },
+      });
+      assert.equal(staleEnqueueNoConfirm.isError, true);
+      assert.equal((parseToolText(staleEnqueueNoConfirm).error as { code: string }).code, 'CONFIRMATION_REQUIRED');
+
+      const staleEnqueueConfirmed = await client.callTool({
+        name: 'ops_list_stale_listings',
+        arguments: { accountId: acc1.id, enqueueSuggestions: true, confirmed: true },
+      });
+      assert.notEqual(staleEnqueueConfirmed.isError, true);
+
       // 8. Notifications non-secret channel update preserves secret & never leaks it
       const chUpdatedRes = await client.callTool({
         name: 'notifications_update_channel',
@@ -675,6 +697,87 @@ test('MCP Streamable HTTP & stdio cover all 8 domains (98 tools) with confirmati
       assert.equal(chUpdated.channel.name, 'MCP 已停用渠道');
     } finally {
       await client.close();
+    }
+
+    // Verify ops:read-only key cannot run ops_list_stale_listings with enqueueSuggestions=true
+    const opsReadKeyRes = await fetch(`${baseUrl}/api/v1/auth/api-keys`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', cookie, 'x-csrf-token': csrf },
+      body: JSON.stringify({ name: 'ops-read-only', scopes: ['ops:read'] }),
+    });
+    const opsReadKey = ((await opsReadKeyRes.json()) as { data: { secret: string } }).data.secret;
+    const roClient = new Client({ name: 'ops-ro-client', version: '1.0.0' });
+    await roClient.connect(new StreamableHTTPClientTransport(new URL(`${baseUrl}/mcp`), {
+      requestInit: { headers: { authorization: `Bearer ${opsReadKey}` } },
+    }));
+    try {
+      const roEnqueueDenied = await roClient.callTool({
+        name: 'ops_list_stale_listings',
+        arguments: { accountId: acc1.id, enqueueSuggestions: true, confirmed: true },
+      });
+      assert.equal(roEnqueueDenied.isError, true);
+      assert.equal((parseToolText(roEnqueueDenied).error as { code: string }).code, 'API_KEY_SCOPE_FORBIDDEN');
+    } finally {
+      await roClient.close();
+    }
+
+    // Verify restricted API key cannot touch Account 2's market rule, order ledger, or inventory aging via MCP
+    const prod2 = await runtime.store.createProduct({ adminId, accountId: acc2.id, title: '账号二商品', priceMinor: 5500, status: 'published' });
+    await runtime.opsLedger.upsertProductCostProfile({ adminId, productId: prod2.id, purchaseCostMinor: 3000, quantityOnHand: 1, requestId: 'mcp-r1', traceId: 'mcp-t1' });
+    const order2 = await runtime.store.createOrder({
+      adminId,
+      order: {
+        orderNo: 'MCP-ORD-ACC2',
+        accountId: acc2.id,
+        buyerId: 'buyer_acc2',
+        itemId: 'item_acc2',
+        itemTitle: '账号二商品',
+        productId: prod2.id,
+        amountMinor: 5500,
+        paymentStatus: 'paid',
+        orderStatus: 'open',
+        deliveryStatus: 'pending',
+        afterSalesStatus: 'none',
+        deliveryType: 'manual',
+      },
+    });
+    await runtime.market.updateAccountPolicy({ adminId, accountId: acc2.id, allowMarketScan: true, requestId: 'mcp-r2', traceId: 'mcp-t2' });
+    const rule2 = await runtime.market.createRule({ adminId, monitorAccountId: acc2.id, name: '账号二监控', ruleType: 'keyword_search', queryKeyword: 'ipad', requestId: 'mcp-r3', traceId: 'mcp-t3' });
+
+    const restrictedMcpKeyRes = await fetch(`${baseUrl}/api/v1/auth/api-keys`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', cookie, 'x-csrf-token': csrf },
+      body: JSON.stringify({
+        name: 'mcp-restricted-acc1',
+        scopes: ['market:read', 'market:write', 'ops:read', 'ops:write'],
+        accountIds: [acc1.id],
+      }),
+    });
+    const restrictedMcpKey = ((await restrictedMcpKeyRes.json()) as { data: { secret: string } }).data.secret;
+    const restrictedClient = new Client({ name: 'restricted-mcp-client', version: '1.0.0' });
+    await restrictedClient.connect(new StreamableHTTPClientTransport(new URL(`${baseUrl}/mcp`), {
+      requestInit: { headers: { authorization: `Bearer ${restrictedMcpKey}` } },
+    }));
+    try {
+      const agingMasked = await restrictedClient.callTool({ name: 'ops_get_inventory_aging', arguments: {} });
+      assert.notEqual(agingMasked.isError, true);
+      assert.equal(JSON.stringify(agingMasked).includes(acc2.id), false);
+
+      const orderCostBlocked = await restrictedClient.callTool({
+        name: 'ops_update_order_cost',
+        arguments: { orderId: order2.id, itemCostYuan: 10, confirmed: true },
+      });
+      assert.equal(orderCostBlocked.isError, true);
+      assert.equal((parseToolText(orderCostBlocked).error as { code: string }).code, 'FORBIDDEN');
+
+      const ruleDelBlocked = await restrictedClient.callTool({
+        name: 'market_delete_rule',
+        arguments: { ruleId: rule2.id, confirmed: true },
+      });
+      assert.equal(ruleDelBlocked.isError, true);
+      assert.equal((parseToolText(ruleDelBlocked).error as { code: string }).code, 'FORBIDDEN');
+    } finally {
+      await restrictedClient.close();
     }
 
     // Verify stdio HTTP proxy parity on new product draft CRUD & auto-reply settings

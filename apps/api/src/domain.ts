@@ -1487,6 +1487,7 @@ export interface Store {
   setAccountTransport(input: { adminId: string; accountId: string; status: 'connecting' | 'connected' | 'disconnected' | 'failed'; expectedGeneration?: number }): Promise<void>;
   flushAccountRiskAlerts(limit: number): Promise<number>;
   listRiskNotifications(adminId: string): Promise<Array<{ id: string; accountId: string; eventType: 'verification_required' | 'verification_cleared'; createdAt: string }>>;
+  getRiskNotification(adminId: string, id: string): Promise<{ id: string; accountId: string; eventType: 'verification_required' | 'verification_cleared'; createdAt: string } | undefined>;
   acknowledgeRiskNotification(adminId: string, id: string): Promise<boolean>;
   withAccountWriteGuard<T>(accountId: string, work: () => Promise<T>): Promise<T>;
   withAccountArtifactWrite<T>(key: string, work: () => Promise<T>): Promise<T>;

@@ -64,6 +64,12 @@ export class NotificationService {
     return items.map(toNotificationChannelPublicView);
   }
 
+  async getChannel(adminId: string, channelId: string): Promise<NotificationChannelPublicView | undefined> {
+    if (!UUID_RE.test(channelId)) return undefined;
+    const item = await this.repository.getChannel(adminId, channelId);
+    return item ? toNotificationChannelPublicView(item) : undefined;
+  }
+
   async createChannel(input: CreateNotificationChannelInput): Promise<NotificationChannelPublicView> {
     const name = normalizeChannelName(input.name);
     const kind = normalizeChannelKind(input.kind);

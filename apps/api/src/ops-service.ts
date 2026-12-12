@@ -155,6 +155,11 @@ export class OpsRiskAndPricingService {
     return updated;
   }
 
+  async getBuyerRiskEntry(adminId: string, entryId: string): Promise<BuyerRiskEntryRecord | undefined> {
+    if (!UUID_RE.test(entryId)) return undefined;
+    return this.repository.getBuyerRiskEntryById(adminId, entryId);
+  }
+
   async deleteBuyerRisk(adminId: string, entryId: string, requestId: string, traceId: string): Promise<{ deleted: true; id: string }> {
     if (!UUID_RE.test(entryId)) throw new ServiceError(404, 'NOT_FOUND', '风控记录不存在');
     const existing = await this.repository.getBuyerRiskEntryById(adminId, entryId);

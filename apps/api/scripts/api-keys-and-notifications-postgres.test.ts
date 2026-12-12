@@ -161,6 +161,11 @@ test('PostgreSQL safe local product draft deletion cleans RESTRICT FKs and rejec
     });
     await assert.rejects(() => store.deleteLocalProductDraft({ adminId: admin.id, productId: linkedDraft.id }), /PRODUCT_HAS_ORDERS/);
 
+    // 4. Non-UUID productId / notificationId must cleanly return undefined (never PostgreSQL 22P02 500)
+    assert.equal(await store.getProduct(admin.id, 'not-a-uuid'), undefined);
+    assert.equal(await store.deleteLocalProductDraft({ adminId: admin.id, productId: 'not-a-uuid' }), undefined);
+    assert.equal(await store.getRiskNotification(admin.id, 'not-a-uuid'), undefined);
+
     // Clean up test account completely
     assert.ok(await store.deleteAccount(admin.id, account.id));
   } finally {

@@ -2,16 +2,6 @@ import { createId } from './security.js';
 import { ServiceError } from './services.js';
 import { normalizeAutomationPatchForApi, type FishAgentMcpBackend } from './mcp-types.js';
 
-function sanitizeChannelConfig(config: Record<string, unknown> | undefined): Record<string, unknown> | undefined {
-  if (!config) return undefined;
-  const safe: Record<string, unknown> = {};
-  for (const [key, value] of Object.entries(config)) {
-    if (/secret|password|token/i.test(key)) continue;
-    safe[key] = value;
-  }
-  return safe;
-}
-
 /**
  * HTTP proxy backend used by `mcp-stdio.ts` so stdio MCP clients go through
  * the exact same Bearer API Key authentication, rate limiting, and audit path.
@@ -82,7 +72,7 @@ export function createHttpProxyMcpBackend(options: {
     updateNotificationChannel: (input) => apiCall('PATCH', `/api/v1/notifications/channels/${encodeURIComponent(input.channelId)}`, {
       name: input.name,
       enabled: input.enabled,
-      config: sanitizeChannelConfig(input.config),
+      config: input.config,
       eventTypes: input.eventTypes,
       accountIds: input.accountIds,
       quietHours: input.quietHours,

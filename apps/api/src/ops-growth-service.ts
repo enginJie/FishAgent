@@ -114,12 +114,18 @@ export class ListingGrowthService {
   async scanDiagnostics(input: {
     adminId: string;
     accountId?: string;
+    accountIds?: string[];
     enqueueSuggestions?: boolean;
     nowMs?: number;
   }): Promise<{ items: ListingDiagnosticItem[]; jobsCreated: number }> {
     const nowMs = input.nowMs ?? Date.now();
     const allAccounts = (await this.store.listAccounts(input.adminId)).items;
-    const accounts = input.accountId ? allAccounts.filter((a) => a.id === input.accountId) : allAccounts;
+    const allowedSet = input.accountIds ? new Set(input.accountIds) : undefined;
+    const accounts = input.accountId
+      ? allAccounts.filter((a) => a.id === input.accountId && (!allowedSet || allowedSet.has(a.id)))
+      : allowedSet
+        ? allAccounts.filter((a) => allowedSet.has(a.id))
+        : allAccounts;
 
     const diagnostics: ListingDiagnosticItem[] = [];
     let jobsCreated = 0;
@@ -254,6 +260,11 @@ export class ListingGrowthService {
     return this.repository.listActionJobs(adminId, filter);
   }
 
+  async getJob(adminId: string, jobId: string): Promise<ListingActionJobRecord | undefined> {
+    if (!UUID_RE.test(jobId)) return undefined;
+    return this.repository.getActionJob(adminId, jobId);
+  }
+
   async approveJob(input: { adminId: string; jobId: string; requestId: string; traceId: string; nowMs?: number; skipGap?: boolean }): Promise<ListingActionJobRecord> {
     if (!UUID_RE.test(input.jobId)) throw new ServiceError(404, 'NOT_FOUND', '运营任务不存在');
     const job = await this.repository.getActionJob(input.adminId, input.jobId);
@@ -270,6 +281,9 @@ export class ListingGrowthService {
     if (!UUID_RE.test(jobId)) throw new ServiceError(404, 'NOT_FOUND', '运营任务不存在');
     const job = await this.repository.getActionJob(adminId, jobId);
     if (!job) throw new ServiceError(404, 'NOT_FOUND', '运营任务不存在');
+    if (job.status !== 'suggested' && job.status !== 'approved') {
+      throw new ServiceError(409, 'CONFLICT', `任务当前状态为 ${job.status}，无法拒绝`);
+    }
     const updated = await this.repository.updateActionJob(adminId, jobId, { status: 'rejected' });
     if (!updated) throw new ServiceError(404, 'NOT_FOUND', '运营任务不存在');
     await this.recordAudit(adminId, 'ops.listing_action.rejected', jobId, requestId, traceId, { productId: job.productId });

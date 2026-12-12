@@ -90,7 +90,13 @@ export function resolveRouteAuthPolicy(method: string, path: string): RouteAuthP
 
   // Market (VS-3 & VS-4)
   if (path.startsWith('/api/v1/market/')) {
-    if (upperMethod === 'GET' || path === '/api/v1/market/search') return { mode: 'scope', scope: 'market:read' };
+    if (
+      upperMethod === 'GET'
+      || path === '/api/v1/market/search'
+      || (upperMethod === 'POST' && /^\/api\/v1\/market\/items\/[^/]+\/evaluate$/.test(path))
+    ) {
+      return { mode: 'scope', scope: 'market:read' };
+    }
     if (/\/inquire$/.test(path)) return { mode: 'scope', scope: 'market:engage' };
     return { mode: 'scope', scope: 'market:write' };
   }
@@ -132,4 +138,43 @@ export function filterByApiKeyAccounts<T extends { accountId?: string; id?: stri
     const target = item[key];
     return typeof target === 'string' && authContext.restrictedAccountIds!.has(target);
   });
+}
+
+/**
+ * Enforces that Bearer API Key requests cannot create/modify notification secrets,
+ * redirect WeCom corpSecret via `apiBaseUrl`, enable `allowPrivateNetwork` SSRF,
+ * or retarget an existing private-network/secret-bearing webhook URL.
+ */
+export function assertApiKeyNotificationChannelConfigSafe(
+  authContext: AuthContext,
+  input: {
+    secret?: unknown;
+    config?: Record<string, unknown>;
+    existingChannel?: { kind: string; hasSecret: boolean; config: Record<string, unknown> };
+  },
+): void {
+  if (authContext.authMethod !== 'api_key') return;
+  if (input.secret !== undefined) {
+    throw new ServiceError(403, 'SESSION_AUTH_REQUIRED', '配置、修改或清空通知渠道密钥需要浏览器会话认证');
+  }
+  const config = input.config;
+  if (!config || typeof config !== 'object' || Array.isArray(config)) return;
+  for (const key of Object.keys(config)) {
+    if (/secret|password|token/i.test(key)) {
+      throw new ServiceError(403, 'SESSION_AUTH_REQUIRED', '通知渠道配置中的密钥字段需要浏览器会话认证');
+    }
+  }
+  if (config.apiBaseUrl !== undefined) {
+    throw new ServiceError(403, 'SESSION_AUTH_REQUIRED', '修改微工作台 API 地址可能转发渠道密钥，需要浏览器会话认证');
+  }
+  if (config.allowPrivateNetwork !== undefined) {
+    throw new ServiceError(403, 'SESSION_AUTH_REQUIRED', '配置内网 Webhook 访问策略需要浏览器会话认证');
+  }
+  if (config.url !== undefined && input.existingChannel?.kind === 'webhook') {
+    const existingPrivate = input.existingChannel.config.allowPrivateNetwork === true;
+    const urlChanged = String(config.url).trim() !== String(input.existingChannel.config.url ?? '').trim();
+    if (urlChanged && (existingPrivate || input.existingChannel.hasSecret)) {
+      throw new ServiceError(403, 'SESSION_AUTH_REQUIRED', '修改已配置密钥或允许内网访问的 Webhook 地址需要浏览器会话认证');
+    }
+  }
 }

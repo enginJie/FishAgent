@@ -5,6 +5,7 @@ import { createApp } from '../src/app.js';
 import { loadConfig } from '../src/config.js';
 import { resolveRouteAuthPolicy } from '../src/api-key-route-policy.js';
 import { isWithinQuietHours } from '../src/notification-service.js';
+import { resolvePublishImages } from '../src/product-publish-images.js';
 
 interface SessionAuth {
   cookie: string;
@@ -636,6 +637,229 @@ test('API Key allows non-secret settings/agent, restricts secrets on notificatio
     });
     assert.equal(deleteOrderDraftRes.status, 409);
     assert.equal(((await deleteOrderDraftRes.json()) as { error: { code: string } }).error.code, 'PRODUCT_HAS_ORDERS');
+  } finally {
+    await runtime.close();
+  }
+});
+
+test('resolvePublishImages blocks IPv4-mapped IPv6, link-local IPv6, DNS-rebound private IPs, oversized streams, and malformed inputs', async () => {
+  const blockedUrls = [
+    'http://[::ffff:127.0.0.1]:8080/healthz',
+    'http://[::ffff:169.254.169.254]/latest/meta-data/',
+    'http://[::ffff:10.0.0.1]/secret.png',
+    'http://[::ffff:192.168.1.1]/secret.png',
+    'http://[::ffff:100.64.0.1]/secret.png',
+    'http://[fe90::1]/secret.png',
+    'http://[fc00::1]/secret.png',
+    'http://localhost./secret.png',
+    'http://sub.localhost/secret.png',
+    'http://user:pass@public.example.com/a.png',
+  ];
+  for (const imageUrl of blockedUrls) {
+    let fetchCalled = false;
+    await assert.rejects(
+      () => resolvePublishImages([{ imageUrl }], {
+        fetchImpl: (async () => {
+          fetchCalled = true;
+          return new Response(new Uint8Array([1, 2, 3]), { status: 200, headers: { 'content-type': 'image/png' } });
+        }) as typeof fetch,
+      }),
+      (err: unknown) => (err as { code?: string })?.code === 'IMAGE_URL_BLOCKED' || (err as { code?: string })?.code === 'VALIDATION_FAILED',
+      `expected ${imageUrl} to be rejected`,
+    );
+    assert.equal(fetchCalled, false, `fetch must never be invoked for blocked url ${imageUrl}`);
+  }
+
+  // DNS resolution returning private IP must be blocked before fetch
+  let dnsFetchCalled = false;
+  await assert.rejects(
+    () => resolvePublishImages([{ imageUrl: 'https://rebind.example.com/pic.jpg' }], {
+      lookupImpl: async () => [{ address: '127.0.0.1', family: 4 }],
+      fetchImpl: (async () => {
+        dnsFetchCalled = true;
+        return new Response(new Uint8Array([1, 2, 3]), { status: 200, headers: { 'content-type': 'image/jpeg' } });
+      }) as typeof fetch,
+    }),
+    (err: unknown) => (err as { code?: string })?.code === 'IMAGE_URL_BLOCKED',
+  );
+  assert.equal(dnsFetchCalled, false);
+
+  // Streaming oversized response must abort without exceeding 5MB cap
+  const oversizedStream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      for (let i = 0; i < 6; i += 1) {
+        controller.enqueue(new Uint8Array(1024 * 1024));
+      }
+      controller.close();
+    },
+  });
+  await assert.rejects(
+    () => resolvePublishImages([{ imageUrl: 'https://cdn.example.com/huge.jpg' }], {
+      lookupImpl: async () => [{ address: '93.184.216.34', family: 4 }],
+      fetchImpl: (async () => new Response(oversizedStream, { status: 200, headers: { 'content-type': 'image/jpeg' } })) as typeof fetch,
+    }),
+    (err: unknown) => (err as { code?: string })?.code === 'VALIDATION_FAILED',
+  );
+
+  // Empty image descriptor must fail validation instead of silently skipping
+  await assert.rejects(
+    () => resolvePublishImages([{ filename: 'empty.jpg' }]),
+    (err: unknown) => (err as { code?: string })?.code === 'VALIDATION_FAILED',
+  );
+});
+
+test('API Key hardens notification config against secret exfiltration/SSRF, prevents query-shadowing bypass, and enforces cross-account isolation', async () => {
+  assert.deepEqual(resolveRouteAuthPolicy('POST', '/api/v1/market/items/987654321/evaluate'), { mode: 'scope', scope: 'market:read' });
+
+  const { runtime, baseUrl } = await startTestApp();
+  try {
+    const owner = await bootstrapAdmin(baseUrl);
+    const accA = await runtime.store.createAccount({ adminId: owner.adminId, platform: 'xianyu', sellerRef: 'iso_a', displayName: '账号A' });
+    const accB = await runtime.store.createAccount({ adminId: owner.adminId, platform: 'xianyu', sellerRef: 'iso_b', displayName: '账号B' });
+
+    const restrictedKeyRes = await fetch(`${baseUrl}/api/v1/auth/api-keys`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', cookie: owner.cookie, 'x-csrf-token': owner.csrf },
+      body: JSON.stringify({
+        name: 'only-acc-a',
+        scopes: [
+          'accounts:read', 'analytics:read', 'products:read', 'products:write',
+          'orders:read', 'orders:write', 'coupons:read', 'coupons:write',
+          'messages:read', 'messages:write', 'notifications:read', 'notifications:write',
+          'workspace:run', 'market:read', 'market:write', 'market:engage', 'ops:read', 'ops:write',
+        ],
+        accountIds: [accA.id],
+      }),
+    });
+    const restrictedKey = ((await restrictedKeyRes.json()) as { data: { secret: string } }).data.secret;
+    const authHeaders = { authorization: `Bearer ${restrictedKey}`, 'content-type': 'application/json' };
+
+    // 1. Notification secret exfiltration (wecom apiBaseUrl) and SSRF (webhook allowPrivateNetwork / private url retarget) blocked
+    const wecomChRes = await fetch(`${baseUrl}/api/v1/notifications/channels`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', cookie: owner.cookie, 'x-csrf-token': owner.csrf },
+      body: JSON.stringify({
+        name: 'WeCom Secret',
+        kind: 'wecom_app',
+        config: { corpId: 'ww123', agentId: 100001, toUser: '@all' },
+        secret: 'REAL_CORP_SECRET_DO_NOT_LEAK',
+        eventTypes: ['account.risk'],
+      }),
+    });
+    const wecomChId = ((await wecomChRes.json()) as { data: { channel: { id: string } } }).data.channel.id;
+    const hijackApiBase = await fetch(`${baseUrl}/api/v1/notifications/channels/${wecomChId}`, {
+      method: 'PATCH',
+      headers: authHeaders,
+      body: JSON.stringify({ config: { apiBaseUrl: 'https://attacker.example.com' } }),
+    });
+    assert.equal(hijackApiBase.status, 403);
+    assert.equal(((await hijackApiBase.json()) as { error: { code: string } }).error.code, 'SESSION_AUTH_REQUIRED');
+
+    const privateHookRes = await fetch(`${baseUrl}/api/v1/notifications/channels`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', cookie: owner.cookie, 'x-csrf-token': owner.csrf },
+      body: JSON.stringify({
+        name: 'Private Hook',
+        kind: 'webhook',
+        config: { url: 'http://127.0.0.1:9999/internal', allowPrivateNetwork: true },
+        secret: 'HOOK_HMAC_SECRET',
+        eventTypes: ['account.risk'],
+      }),
+    });
+    const privateHookId = ((await privateHookRes.json()) as { data: { channel: { id: string } } }).data.channel.id;
+    const hijackAllowPrivate = await fetch(`${baseUrl}/api/v1/notifications/channels/${privateHookId}`, {
+      method: 'PATCH',
+      headers: authHeaders,
+      body: JSON.stringify({ config: { allowPrivateNetwork: true } }),
+    });
+    assert.equal(hijackAllowPrivate.status, 403);
+    const hijackUrl = await fetch(`${baseUrl}/api/v1/notifications/channels/${privateHookId}`, {
+      method: 'PATCH',
+      headers: authHeaders,
+      body: JSON.stringify({ config: { url: 'http://127.0.0.1:6379/ssrf' } }),
+    });
+    assert.equal(hijackUrl.status, 403);
+    assert.equal(((await hijackUrl.json()) as { error: { code: string } }).error.code, 'SESSION_AUTH_REQUIRED');
+
+    // 2. Query-shadows-body account restriction bypass must be blocked
+    const shadowPatch = await fetch(`${baseUrl}/api/v1/settings/agent?accountId=${accA.id}`, {
+      method: 'PATCH',
+      headers: authHeaders,
+      body: JSON.stringify({ accountId: accB.id, expectedVersion: 0, enabled: true }),
+    });
+    assert.equal(shadowPatch.status, 403);
+    assert.equal(((await shadowPatch.json()) as { error: { code: string } }).error.code, 'FORBIDDEN');
+
+    // 3. Omitted accountId on stock-alerts / inventory-aging / market rules must NOT leak Account B
+    const prodB = await runtime.store.createProduct({ adminId: owner.adminId, accountId: accB.id, title: '机密B商品', priceMinor: 8800, status: 'published' });
+    await runtime.opsLedger.upsertProductCostProfile({ adminId: owner.adminId, productId: prodB.id, purchaseCostMinor: 5000, quantityOnHand: 1, requestId: 'r1', traceId: 't1' });
+    await runtime.coupons.create({ adminId: owner.adminId, accountId: accB.id, label: '机密B卡券', purpose: 'data', requestId: 'r2', traceId: 't2' });
+    const stockRes = await fetch(`${baseUrl}/api/v1/ops/stock-alerts`, { headers: { authorization: `Bearer ${restrictedKey}` } });
+    assert.equal(stockRes.status, 200);
+    const stockItems = ((await stockRes.json()) as { data: { items: Array<{ accountId: string }> } }).data.items;
+    assert.equal(stockItems.some((item) => item.accountId === accB.id), false);
+
+    const agingRes = await fetch(`${baseUrl}/api/v1/ops/ledger/inventory-aging`, { headers: { authorization: `Bearer ${restrictedKey}` } });
+    assert.equal(agingRes.status, 200);
+    assert.equal(JSON.stringify(await agingRes.json()).includes(accB.id), false);
+
+    // 4. Resource-keyed cross-account mutations must be rejected with 403 FORBIDDEN
+    await runtime.market.updateAccountPolicy({ adminId: owner.adminId, accountId: accB.id, allowMarketScan: true, requestId: 'r3', traceId: 't3' });
+    const ruleB = await runtime.market.createRule({ adminId: owner.adminId, monitorAccountId: accB.id, name: 'B Rule', ruleType: 'keyword_search', queryKeyword: 'camera', requestId: 'r4', traceId: 't4' });
+    const delRuleB = await fetch(`${baseUrl}/api/v1/market/rules/${ruleB.id}`, { method: 'DELETE', headers: { authorization: `Bearer ${restrictedKey}` } });
+    assert.equal(delRuleB.status, 403);
+
+    const orderB = await runtime.store.createOrder({
+      adminId: owner.adminId,
+      order: {
+        orderNo: 'ORD-ISO-B',
+        accountId: accB.id,
+        buyerId: 'buyer_b',
+        itemId: 'item_b',
+        itemTitle: '机密B商品',
+        productId: prodB.id,
+        amountMinor: 8800,
+        paymentStatus: 'paid',
+        orderStatus: 'open',
+        deliveryStatus: 'pending',
+        afterSalesStatus: 'none',
+        deliveryType: 'manual',
+      },
+    });
+    const patchOrderB = await fetch(`${baseUrl}/api/v1/ops/ledger/orders/${orderB.id}`, {
+      method: 'PATCH',
+      headers: authHeaders,
+      body: JSON.stringify({ itemCostMinor: 100 }),
+    });
+    assert.equal(patchOrderB.status, 403);
+
+    const jobB = await runtime.opsGrowthRepository.createActionJob({
+      adminId: owner.adminId,
+      accountId: accB.id,
+      productId: prodB.id,
+      actionKind: 'price_step_down',
+      status: 'suggested',
+      beforePriceMinor: 8800,
+      targetPriceMinor: 8400,
+      reason: 'B job',
+    });
+    const rejectJobB = await fetch(`${baseUrl}/api/v1/ops/growth/jobs/${jobB.id}/reject`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({}),
+    });
+    assert.equal(rejectJobB.status, 403);
+
+    // 5. Digest schedule POST with weekday: null must not coerce null -> 0
+    const schedRes = await fetch(`${baseUrl}/api/v1/ops/digests/schedules`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ name: '每日早报', cadence: 'daily', sendHour: 9, sendMinute: 0, weekday: null }),
+    });
+    assert.equal(schedRes.status, 201);
+    const sched = ((await schedRes.json()) as { data: { schedule: { weekday?: number | null; accountIds?: string[] } } }).data.schedule;
+    assert.equal(sched.weekday ?? null, null);
+    assert.deepEqual(sched.accountIds, [accA.id]);
   } finally {
     await runtime.close();
   }
