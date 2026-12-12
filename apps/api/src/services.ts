@@ -473,6 +473,19 @@ export class ProductService {
       throw mapProductStoreError(error);
     }
   }
+
+  async deleteDraft(input: { adminId: string; productId: string; requestId: string; traceId: string; onDeleted?: (product: ProductRecord) => Promise<void> }): Promise<ProductRecord> {
+    if (!isUuid(input.productId)) throw new ServiceError(404, 'NOT_FOUND', 'product not found');
+    try {
+      const deleted = await this.store.deleteLocalProductDraft({ adminId: input.adminId, productId: input.productId });
+      if (!deleted) throw new ServiceError(404, 'NOT_FOUND', 'product not found');
+      await input.onDeleted?.(deleted).catch(() => undefined);
+      await this.audit({ actorId: input.adminId, action: 'product.draft.deleted', targetRef: deleted.id, requestId: input.requestId, traceId: input.traceId, payload: { accountId: deleted.accountId, title: deleted.title, status: deleted.status }, accountId: deleted.accountId });
+      return deleted;
+    } catch (error) {
+      throw mapProductStoreError(error);
+    }
+  }
 }
 
 export class ProductSyncService {
@@ -578,6 +591,8 @@ function mapProductStoreError(error: unknown): ServiceError {
   const code = error instanceof Error ? error.message : String(error);
   if (code === 'ACCOUNT_SCOPE_FORBIDDEN') return new ServiceError(403, 'FORBIDDEN', 'account scope required');
   if (code === 'PRODUCT_VERSION_CONFLICT') return new ServiceError(409, 'PRODUCT_VERSION_CONFLICT', 'product config version conflict');
+  if (code === 'PRODUCT_DELETE_NOT_ALLOWED') return new ServiceError(409, 'PRODUCT_DELETE_NOT_ALLOWED', '仅支持删除未发布到闲鱼的本地商品草稿；已发布或已同步的商品请勿本地删除');
+  if (code === 'PRODUCT_HAS_ORDERS') return new ServiceError(409, 'PRODUCT_HAS_ORDERS', '该商品草稿已关联订单记录，无法删除');
   if (code === 'PRODUCT_DUPLICATE' || (error as { code?: string })?.code === '23505') return new ServiceError(409, 'CONFLICT', 'product already exists');
   if (code === 'PRODUCT_PATCH_EMPTY') return new ServiceError(422, 'VALIDATION_FAILED', 'product patch must contain at least one editable field');
   if (error instanceof ServiceError) return error;

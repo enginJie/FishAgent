@@ -88,7 +88,7 @@ export async function handleMcpHttpRequest(
 
   const server = new McpServer({
     name: 'fishagent-mcp',
-    version: '0.2.0',
+    version: '0.3.0',
   });
   const backend = createDirectMcpBackend(runtime, authContext, ids.traceId);
   registerFishAgentMcpTools(server, backend);

@@ -1603,6 +1603,7 @@ export interface Store {
     status?: ProductStatus;
   }): Promise<ProductRecord>;
   updateProduct(input: { adminId: string; productId: string; expectedConfigVersion: number; patch: ProductPatch }): Promise<ProductRecord | undefined>;
+  deleteLocalProductDraft(input: { adminId: string; productId: string }): Promise<ProductRecord | undefined>;
   upsertExternalProduct(input: { adminId: string; accountId: string; item: XianyuProductItem; syncedAt: string }): Promise<ProductUpsertResult>;
   resetXianyuListRanks(adminId: string, accountId: string): Promise<void>;
   listCouponBatches(adminId: string, query: CouponBatchListQuery): Promise<CouponBatchListResult>;

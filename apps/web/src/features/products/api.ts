@@ -5,6 +5,7 @@ export interface ProductsApiTransport {
   get<T>(path: string): Promise<T>;
   post?<T>(path: string, body?: unknown, init?: RequestInit): Promise<T>;
   patch?<T>(path: string, body?: unknown, init?: RequestInit): Promise<T>;
+  delete?<T>(path: string, init?: RequestInit): Promise<T>;
 }
 
 export interface ProductsApi {
@@ -14,6 +15,7 @@ export interface ProductsApi {
   syncXianyuDetail(productId: string): Promise<XianyuItemDetailVM>;
   createDraft(input: ProductDraftInput, options?: { idempotencyKey?: string }): Promise<ProductVM>;
   updateDraft(productId: string, patch: ProductDraftPatch, options: { configVersion: number; idempotencyKey?: string }): Promise<ProductVM>;
+  deleteDraft?(productId: string, options?: { idempotencyKey?: string }): Promise<{ deleted: true; product: ProductVM }>;
   updateKnowledgeBase(productId: string, input: { accountId: string; knowledgeBase: string | null; configVersion: number; idempotencyKey?: string }): Promise<ProductVM>;
   generateKnowledgeBaseFromConversations(productId: string, input: { accountId: string; configVersion: number; idempotencyKey?: string }): Promise<ProductKnowledgeBaseActionVM>;
   optimizeKnowledgeBase(productId: string, input: { accountId: string; configVersion: number; idempotencyKey?: string }): Promise<ProductKnowledgeBaseActionVM>;
@@ -378,7 +380,7 @@ function idempotencyKey(prefix: string): string {
   return `${prefix}-${Date.now()}-${Math.random().toString(16).slice(2)}`;
 }
 
-function requireTransportMethod<T extends 'post' | 'patch'>(transport: ProductsApiTransport, method: T): NonNullable<ProductsApiTransport[T]> {
+function requireTransportMethod<T extends 'post' | 'patch' | 'delete'>(transport: ProductsApiTransport, method: T): NonNullable<ProductsApiTransport[T]> {
   const handler = transport[method];
   if (!handler) throw new Error(`PRODUCT_${method.toUpperCase()}_TRANSPORT_UNAVAILABLE`);
   return handler as NonNullable<ProductsApiTransport[T]>;
@@ -442,6 +444,16 @@ export function createProductsApi(transport: ProductsApiTransport): ProductsApi 
         },
       });
       return toProductVM(unwrapEnvelope(payload));
+    },
+    async deleteDraft(productId, options = {}) {
+      const deleteRequest = requireTransportMethod(transport, 'delete');
+      const payload = await deleteRequest<{ deleted: true; product: ProductPayload } | ApiEnvelope<{ deleted: true; product: ProductPayload }>>(`/api/v1/products/${encodeURIComponent(productId)}`, {
+        headers: {
+          'Idempotency-Key': options.idempotencyKey ?? idempotencyKey('product-delete-draft'),
+        },
+      });
+      const result = unwrapEnvelope(payload);
+      return { deleted: true as const, product: toProductVM(result.product) };
     },
     async updateKnowledgeBase(productId, input) {
       const patchRequest = requireTransportMethod(transport, 'patch');
@@ -592,6 +604,18 @@ export function createMockProductsApi(seed: ProductVM[] = [
       }
       Object.assign(product, patch, { configVersion: product.configVersion + 1, updatedAt: new Date().toISOString() });
       return product;
+    },
+    async deleteDraft(productId) {
+      const index = seed.findIndex((item) => item.id === productId);
+      if (index < 0) throw new Error('PRODUCT_NOT_FOUND');
+      const product = seed[index]!;
+      if (product.status !== 'draft' || Boolean(product.externalProductRef) || product.source === 'xianyu') {
+        const error = new Error('仅支持删除未发布到闲鱼的本地商品草稿') as Error & { status?: number };
+        error.status = 409;
+        throw error;
+      }
+      seed.splice(index, 1);
+      return { deleted: true as const, product };
     },
     async updateKnowledgeBase(productId, input) {
       const product = seed.find((item) => item.id === productId);

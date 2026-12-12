@@ -234,4 +234,29 @@ describe('products canonical API adapter', () => {
     const detail = await api.getXianyuDetail('product-2');
     expect(detail).toMatchObject({ productId: 'product-2', itemId: 'item-2', title: '已保存商品', browseCount: 18, wantCount: 2, detailSyncedAt: '2026-09-22T02:00:00.000Z', images: [{ storageKey: 'products/2/hero.webp', url: 'https://cdn.example/hero.webp', width: 800, height: 600 }] });
   });
+
+  it('sends canonical DELETE request with Idempotency-Key for safe local draft deletion', async () => {
+    const calls: Array<{ path: string; headers: Headers }> = [];
+    const api = createProductsApi({
+      async get<T>() { return { success: true, data: { items: [], total: 0, page: 1, pageSize: 20, totalPages: 1 } } as T; },
+      async delete<T>(path: string, init?: RequestInit) {
+        calls.push({ path, headers: new Headers(init?.headers) });
+        return { success: true, data: { deleted: true, product: { id: 'draft-1', accountId: 'account-1', title: '草稿一', status: 'draft', configVersion: 1, updatedAt: '2026-12-12T00:00:00.000Z' } } } as T;
+      },
+    });
+
+    const result = await api.deleteDraft!('draft-1', { idempotencyKey: 'del-draft-1' });
+    expect(calls).toHaveLength(1);
+    expect(calls[0]?.path).toBe('/api/v1/products/draft-1');
+    expect(calls[0]?.headers.get('Idempotency-Key')).toBe('del-draft-1');
+    expect(result).toMatchObject({ deleted: true, product: { id: 'draft-1', status: 'draft' } });
+  });
+
+  it('deletes local drafts and blocks published products in the mock adapter', async () => {
+    const api = createMockProductsApi();
+    await expect(api.deleteDraft!('product-001')).rejects.toThrow('本地商品草稿');
+    const deleted = await api.deleteDraft!('product-002');
+    expect(deleted.deleted).toBe(true);
+    expect((await api.list({ accountId: 'account-001' })).items.map((item) => item.id)).toEqual(['product-001']);
+  });
 });
