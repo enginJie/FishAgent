@@ -59,6 +59,8 @@ accountRiskAlertWorker.start();
 productAutomationReminderWorker.start();
 runtime.notificationDispatchWorker.start();
 runtime.marketMonitorWorker.start();
+runtime.opsDigestWorker.start();
+runtime.opsGrowthWorker.start();
 const shutdown = (signal: string) => {
   void (async () => {
     await outcomeReviewWorker?.stop();
@@ -68,6 +70,8 @@ const shutdown = (signal: string) => {
     await accountRiskAlertWorker.stop();
     await productAutomationReminderWorker.stop();
     await runtime.marketMonitorWorker.stop();
+    await runtime.opsDigestWorker.stop();
+    await runtime.opsGrowthWorker.stop();
     await runtime.notificationDispatchWorker.stop();
     await worker.stop();
     await runtime.modelProviderRuntime.close();

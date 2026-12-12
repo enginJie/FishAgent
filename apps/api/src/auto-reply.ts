@@ -8,6 +8,8 @@ import type { AutoReplyRepairCandidateResult, AutoReplyRepairRuntime } from './a
 import type { AutoReplyGodViewSink } from './auto-reply-god-view.js';
 import { AutoReplyDeadlineError, createAutoReplyDeadline, withAbort, timeoutProgress, type AutoReplyDeadline } from './auto-reply-timeout.js';
 import { DEFAULT_AUTO_REPLY_AGENT_CONFIG, secondsToMilliseconds } from './auto-reply-agent-settings.js';
+import { detectBuyerChatRiskSignals, evaluateReplyPriceFloorGuard, type BuyerRiskEntryRecord, type EffectiveProductPricingPolicy } from './ops-domain.js';
+import type { OpsRiskAndPricingService } from './ops-service.js';
 
 export type AutoReplyIntent = 'price' | 'availability' | 'delivery' | 'general' | 'refund' | 'complaint' | 'cross_product' | 'credential_request' | 'prompt_injection' | 'other';
 
@@ -24,6 +26,8 @@ export interface AutoReplyContext {
   recentMessages: Array<Pick<MessageRecord, 'direction' | 'senderRole' | 'bodyText'> & Partial<Pick<MessageRecord, 'createdAt' | 'source' | 'bodyType' | 'bodyRef'>>>;
   pendingBuyerMessages?: Array<Pick<MessageRecord, 'id' | 'direction' | 'senderRole' | 'bodyText' | 'bodyType' | 'bodyRef' | 'createdAt'>>;
   product?: AutoReplyProductContext;
+  pricingPolicy?: EffectiveProductPricingPolicy;
+  buyerRisk?: BuyerRiskEntryRecord;
   orders: AutoReplyOrderContext[];
 }
 
@@ -175,6 +179,7 @@ export interface AutoReplyServiceOptions {
   maxMessageAgeMs?: number;
   now?: () => number;
   onHandoff?: (event: { adminId: string; accountId: string; conversationId: string; runId: string; reason: string; intent?: string; buyerName?: string }) => Promise<void> | void;
+  opsRiskPricing?: OpsRiskAndPricingService;
 }
 
 export interface AutoReplyServiceRuntimeOptions {
@@ -232,6 +237,7 @@ export class AutoReplyService {
   private readonly maxMessageAgeMs: number;
   private readonly now: () => number;
   private readonly onHandoff?: AutoReplyServiceOptions['onHandoff'];
+  private readonly opsRiskPricing?: OpsRiskAndPricingService;
   private readonly pendingInitialWindows = new Map<string, PendingInitialWindow>();
   private readonly activeGenerationTasks = new Map<string, ActiveGenerationTask>();
 
@@ -264,6 +270,7 @@ export class AutoReplyService {
     this.maxMessageAgeMs = options.maxMessageAgeMs ?? DEFAULT_AUTO_REPLY_MAX_MESSAGE_AGE_MS;
     this.now = options.now ?? (() => Date.now());
     this.onHandoff = options.onHandoff;
+    this.opsRiskPricing = options.opsRiskPricing;
   }
 
   async processInbound(input: { adminId: string; conversationId: string; inboundMessageId: string; senderName?: string; requestId?: string; traceId?: string; sourceEventId?: string; sourceSequence?: number }): Promise<AutoReplyProcessResult> {
@@ -414,6 +421,41 @@ export class AutoReplyService {
         } });
         await this.recordAudit(input.adminId, conversation.accountId, run.id, requestId, traceId, { decision: 'skipped', reason: failureCode, messageCreatedAt: inboundMessage.createdAt, ageMs: recency.ageMs, maxAgeMs: recency.maxAgeMs });
         return { run: updated ?? run, inboundMessage };
+      }
+      if (this.opsRiskPricing) {
+        const buyerRisk = await this.opsRiskPricing.resolveBuyerRisk(input.adminId, conversation.accountId, conversation.buyerRef).catch(() => undefined);
+        if (buyerRisk && (buyerRisk.riskLevel === 'blacklist' || (buyerRisk.riskLevel === 'greylist' && buyerRisk.forceHandoff))) {
+          const riskFlag = `buyer_risk_${buyerRisk.riskLevel}`;
+          const updated = await updateRun({
+            status: 'handoff',
+            decision: 'handoff',
+            failureCode: 'BUYER_RISK_BLOCKED',
+            riskFlags: [riskFlag],
+            eventPayload: {
+              input: { kind: 'buyer_risk_gate', buyerRef: conversation.buyerRef, riskLevel: buyerRisk.riskLevel },
+              output: { decision: 'handoff', reason: 'BUYER_RISK_BLOCKED', riskLevel: buyerRisk.riskLevel },
+              error: { code: 'BUYER_RISK_BLOCKED' },
+            },
+          });
+          await this.recordAudit(input.adminId, conversation.accountId, run.id, requestId, traceId, {
+            decision: 'handoff',
+            failureCode: 'BUYER_RISK_BLOCKED',
+            buyerRef: conversation.buyerRef,
+            riskLevel: buyerRisk.riskLevel,
+            entryId: buyerRisk.id,
+          });
+          void this.opsRiskPricing.recordBuyerRiskHitAndNotify({
+            adminId: input.adminId,
+            accountId: conversation.accountId,
+            entry: buyerRisk,
+            stage: 'auto_reply',
+            refId: conversation.id,
+            itemTitle: conversation.itemTitle,
+            actionTaken: 'AI 自动回复已阻断并转人工',
+          });
+          void Promise.resolve(this.onHandoff?.({ adminId: input.adminId, accountId: conversation.accountId, conversationId: conversation.id, runId: run.id, reason: 'BUYER_RISK_BLOCKED', buyerName: conversation.buyerDisplayName ?? conversation.buyerRef })).catch(() => undefined);
+          return { run: updated ?? run, inboundMessage };
+        }
       }
       const runtime = await this.resolveRuntimeOptions(input.adminId, conversation.accountId);
       deadline = createAutoReplyDeadline(runtime.totalTimeoutMs);
@@ -726,6 +768,45 @@ export class AutoReplyService {
         } });
         await this.recordAudit(input.adminId, conversation.accountId, run.id, requestId, traceId, { decision: 'handoff', intent: classification.intent, failureCode: 'GENERATED_CONTENT_BLOCKED' });
         void Promise.resolve(this.onHandoff?.({ adminId: input.adminId, accountId: conversation.accountId, conversationId: conversation.id, runId: run.id, reason: 'generated_sensitive_content', intent: classification.intent, buyerName: conversation.buyerDisplayName ?? conversation.buyerRef })).catch(() => undefined);
+        return { run: updated ?? run, inboundMessage, classification, context };
+      }
+
+      const priceFloorGuard = evaluateReplyPriceFloorGuard(reply, context.pricingPolicy);
+      if (!priceFloorGuard.allowed && priceFloorGuard.violatedAmountMinor !== undefined && priceFloorGuard.hardFloorMinor !== undefined) {
+        const replyDigest = digestJson({ reply });
+        const chatRiskSignals = detectBuyerChatRiskSignals(inboundMessage.bodyText).map((s) => s.code);
+        const riskFlags = [...new Set([...classification.riskFlags, ...chatRiskSignals, 'price_floor_violation'])];
+        const updated = await updateRun({
+          status: 'handoff',
+          decision: 'handoff',
+          riskFlags,
+          failureCode: 'PRICE_FLOOR_VIOLATION',
+          eventPayload: {
+            input: { kind: 'price_floor_guard', replyDigest, hardFloorMinor: priceFloorGuard.hardFloorMinor },
+            output: { decision: 'handoff', reason: 'PRICE_FLOOR_VIOLATION', violatedAmountMinor: priceFloorGuard.violatedAmountMinor, matchedSnippet: priceFloorGuard.matchedSnippet },
+            error: { code: 'PRICE_FLOOR_VIOLATION' },
+          },
+        });
+        await this.recordAudit(input.adminId, conversation.accountId, run.id, requestId, traceId, {
+          decision: 'handoff',
+          intent: classification.intent,
+          failureCode: 'PRICE_FLOOR_VIOLATION',
+          violatedAmountMinor: priceFloorGuard.violatedAmountMinor,
+          hardFloorMinor: priceFloorGuard.hardFloorMinor,
+        });
+        void this.opsRiskPricing?.notifyPriceFloorBlocked({
+          adminId: input.adminId,
+          accountId: conversation.accountId,
+          conversationId: conversation.id,
+          runId: run.id,
+          productId: context.product?.id,
+          productTitle: context.product?.title ?? conversation.itemTitle,
+          buyerLabel: conversation.buyerDisplayName ?? conversation.buyerRef,
+          violatedAmountMinor: priceFloorGuard.violatedAmountMinor,
+          hardFloorMinor: priceFloorGuard.hardFloorMinor,
+          matchedSnippet: priceFloorGuard.matchedSnippet,
+        });
+        void Promise.resolve(this.onHandoff?.({ adminId: input.adminId, accountId: conversation.accountId, conversationId: conversation.id, runId: run.id, reason: 'PRICE_FLOOR_VIOLATION', intent: classification.intent, buyerName: conversation.buyerDisplayName ?? conversation.buyerRef })).catch(() => undefined);
         return { run: updated ?? run, inboundMessage, classification, context };
       }
 
@@ -1080,6 +1161,12 @@ export class AutoReplyService {
       .map((message) => ({ id: message.id, direction: message.direction, senderRole: message.senderRole, bodyType: message.bodyType, bodyText: message.bodyText, bodyRef: message.bodyRef, createdAt: message.createdAt }));
     const product = await this.findProduct(adminId, conversation);
     const orders = await this.findOrders(adminId, conversation);
+    const [pricingPolicy, buyerRisk] = this.opsRiskPricing
+      ? await Promise.all([
+          product ? this.opsRiskPricing.getProductPricingPolicy(adminId, product.id).catch(() => undefined) : Promise.resolve(undefined),
+          this.opsRiskPricing.resolveBuyerRisk(adminId, conversation.accountId, conversation.buyerRef).catch(() => undefined),
+        ])
+      : [undefined, undefined];
     return {
       conversation,
       inboundMessage,
@@ -1089,6 +1176,8 @@ export class AutoReplyService {
         .map((message) => ({ direction: message.direction, senderRole: message.senderRole, bodyType: message.bodyType, bodyText: message.bodyText, bodyRef: message.bodyRef })),
       pendingBuyerMessages,
       product,
+      pricingPolicy,
+      buyerRisk,
       orders,
     };
   }

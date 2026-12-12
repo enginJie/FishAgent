@@ -14,6 +14,8 @@ export const API_KEY_SCOPES = [
   'market:engage',
   'notifications:read',
   'notifications:write',
+  'ops:read',
+  'ops:write',
   'workspace:run',
 ] as const;
 

@@ -173,6 +173,84 @@ export function buildOpenApiSpec(serverUrl = '/'): Record<string, unknown> {
       '/api/v1/market/deals/{dealId}/convert-to-product-draft': {
         post: { summary: '结合 7d/30d 历史行情定价参考将捡漏商品一键转为卖家端商品草稿', 'x-required-scope': 'market:write', responses: { '201': { description: 'Product draft created' } } },
       },
+      '/api/v1/ops/buyer-risk': {
+        get: { summary: '查询买家风控灰黑名单与拦截命中统计', 'x-required-scope': 'ops:read', responses: { '200': { description: 'Buyer risk entries' } } },
+        post: { summary: '新增或更新买家黑/灰/VIP 风控名单', 'x-required-scope': 'ops:write', responses: { '201': { description: 'Buyer risk entry saved' } } },
+      },
+      '/api/v1/ops/buyer-risk/{entryId}': {
+        patch: { summary: '更新买家风控名单记录', 'x-required-scope': 'ops:write', responses: { '200': { description: 'Updated' } } },
+        delete: { summary: '移除买家风控名单记录', 'x-required-scope': 'ops:write', responses: { '200': { description: 'Deleted' } } },
+      },
+      '/api/v1/products/{productId}/pricing-policy': {
+        get: { summary: '获取商品实物/虚拟属性与结构化议价底线', 'x-required-scope': 'products:read', responses: { '200': { description: 'Pricing policy' } } },
+        put: { summary: '配置商品实物/虚拟属性、首轮可让价、绝对底价红线与库龄放宽规则', 'x-required-scope': 'products:write', responses: { '200': { description: 'Pricing policy updated' } } },
+      },
+      '/api/v1/ops/digests/schedules': {
+        get: { summary: '列出定时经营日报/周报日程', 'x-required-scope': 'ops:read', responses: { '200': { description: 'Digest schedules' } } },
+        post: { summary: '创建定时微信经营日报/周报日程', 'x-required-scope': 'ops:write', responses: { '201': { description: 'Schedule created' } } },
+      },
+      '/api/v1/ops/digests/preview': {
+        post: { summary: '实时生成经营汇总与 Markdown 简报预览', 'x-required-scope': 'ops:read', responses: { '200': { description: 'Digest preview' } } },
+      },
+      '/api/v1/ops/digests/send-now': {
+        post: { summary: '立即生成并推送一次经营简报至通知渠道', 'x-required-scope': 'ops:write', responses: { '200': { description: 'Digest sent' } } },
+      },
+      '/api/v1/ops/stock-alerts': {
+        get: { summary: '查看虚拟卡密批次库存水位、7日消耗与预计可售天数', 'x-required-scope': 'ops:read', responses: { '200': { description: 'Stock statuses' } } },
+      },
+      '/api/v1/ops/stock-alerts/check': {
+        post: { summary: '立即执行一次卡密低库存巡检并推送告警', 'x-required-scope': 'ops:write', responses: { '200': { description: 'Check result' } } },
+      },
+      '/api/v1/coupons/batches/{batchId}/stock-alert': {
+        get: { summary: '查看指定卡密批次的低库存告警阈值配置', 'x-required-scope': 'coupons:read', responses: { '200': { description: 'Alert rule' } } },
+        put: { summary: '配置指定卡密批次的低库存张数、可售天数与冷却时间', 'x-required-scope': 'coupons:write', responses: { '200': { description: 'Alert rule saved' } } },
+      },
+      '/api/v1/ops/ledger/settings': {
+        get: { summary: '读取账本默认服务费率（bps）与实物参考运费', 'x-required-scope': 'ops:read', responses: { '200': { description: 'Ledger settings' } } },
+        put: { summary: '更新账本默认服务费率与实物参考运费', 'x-required-scope': 'ops:write', responses: { '200': { description: 'Settings updated' } } },
+      },
+      '/api/v1/products/{productId}/cost-profile': {
+        get: { summary: '查询商品采购成本、维修配件费与在库数量', 'x-required-scope': 'products:read', responses: { '200': { description: 'Product cost profile' } } },
+        put: { summary: '登记或更新商品采购成本、配件费、参考运费与入库时间', 'x-required-scope': 'products:write', responses: { '200': { description: 'Cost profile updated' } } },
+      },
+      '/api/v1/coupons/batches/{batchId}/cost': {
+        get: { summary: '查询虚拟卡密批次单张采购成本', 'x-required-scope': 'coupons:read', responses: { '200': { description: 'Coupon batch cost' } } },
+        put: { summary: '设置虚拟卡密批次单张采购成本', 'x-required-scope': 'coupons:write', responses: { '200': { description: 'Batch cost updated' } } },
+      },
+      '/api/v1/ops/ledger/summary': {
+        get: { summary: '获取实物/虚拟分拆真实利润汇总与 ROI', 'x-required-scope': 'ops:read', responses: { '200': { description: 'Profit summary' } } },
+      },
+      '/api/v1/ops/ledger/orders': {
+        get: { summary: '查询订单级利润台账明细', 'x-required-scope': 'ops:read', responses: { '200': { description: 'Order ledger entries' } } },
+      },
+      '/api/v1/ops/ledger/orders/{orderId}': {
+        patch: { summary: '手工修正单笔订单采购/运费/退款成本并重算净利', 'x-required-scope': 'ops:write', responses: { '200': { description: 'Updated entry' } } },
+      },
+      '/api/v1/ops/ledger/inventory-aging': {
+        get: { summary: '查询实物压货库龄与虚拟卡密库存资金占用', 'x-required-scope': 'ops:read', responses: { '200': { description: 'Inventory aging report' } } },
+      },
+      '/api/v1/ops/ledger/export.csv': {
+        get: { summary: '导出 UTF-8 BOM 利润台账 CSV 文件', 'x-required-scope': 'ops:read', responses: { '200': { description: 'CSV file' } } },
+      },
+      '/api/v1/ops/growth/accounts/{accountId}/policy': {
+        get: { summary: '查看账号低频擦亮与阶梯调价安全策略', 'x-required-scope': 'ops:read', responses: { '200': { description: 'Growth policy' } } },
+        put: { summary: '更新账号低频擦亮时间窗、日上限与调价步长策略', 'x-required-scope': 'ops:write', responses: { '200': { description: 'Policy updated' } } },
+      },
+      '/api/v1/ops/growth/diagnostics': {
+        get: { summary: '查看在售商品滞销与行情偏离诊断', 'x-required-scope': 'ops:read', responses: { '200': { description: 'Diagnostics' } } },
+      },
+      '/api/v1/ops/growth/diagnostics/scan': {
+        post: { summary: '执行滞销诊断并生成待审批阶梯降价建议（严守底价红线）', 'x-required-scope': 'ops:write', responses: { '200': { description: 'Diagnostics & created jobs' } } },
+      },
+      '/api/v1/ops/growth/jobs': {
+        get: { summary: '查询商品擦亮/调价审批与执行任务记录', 'x-required-scope': 'ops:read', responses: { '200': { description: 'Jobs' } } },
+      },
+      '/api/v1/ops/growth/jobs/{jobId}/approve': {
+        post: { summary: '审批并执行指定滞销调价或擦亮任务', 'x-required-scope': 'ops:write', responses: { '200': { description: 'Job executed' } } },
+      },
+      '/api/v1/ops/growth/products/{productId}/polish-now': {
+        post: { summary: '触发单件商品低频擦亮（支持 dryRun 演练）', 'x-required-scope': 'ops:write', responses: { '200': { description: 'Polish job result' } } },
+      },
     },
   };
 }

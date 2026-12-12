@@ -79,6 +79,15 @@ export class NotConfiguredAutomationExecutionAdapter implements ProductAutomatio
   async markManualReview(): Promise<never> { throw new AutomationExecutionBlockedError(); }
 }
 
+export type ProductAutomationBuyerRiskCheck = (input: {
+  adminId: string;
+  accountId: string;
+  buyerRef: string;
+  orderNo: string;
+  itemTitle?: string;
+  trigger: ProductAutomationTriggerKind;
+}) => Promise<{ decision: 'allow' | 'block' | 'manual_review'; reason?: string }>;
+
 export class ProductAutomationTrigger {
   constructor(
     private readonly store: Store,
@@ -88,6 +97,7 @@ export class ProductAutomationTrigger {
     private readonly audit?: (input: { actorId: string; action: string; targetRef?: string; requestId: string; traceId: string; payload: unknown; accountId?: string }) => Promise<string>,
     /** The safe default is blocked; production assembly injects env config. */
     private readonly liveConfig: ProductAutomationLiveConfig = DEFAULT_PRODUCT_AUTOMATION_LIVE_CONFIG,
+    private readonly buyerRiskCheck?: ProductAutomationBuyerRiskCheck,
   ) {}
 
   async onOrderRefresh(input: { adminId: string; accountId: string; items: OrderRecord[]; requestId: string; traceId: string }): Promise<ProductAutomationTriggerBatchResult> {
@@ -189,6 +199,22 @@ export class ProductAutomationTrigger {
         const liveBlockReason = productAutomationLiveBlockReason(this.liveConfig, liveBuyerIdentity);
         if (liveBlockReason) {
           return this.finish(trigger, order.orderNo, { trigger, orderNo: order.orderNo, status: 'blocked', reason: liveBlockReason }, adminId, order.accountId, requestId, traceId);
+        }
+        if (this.buyerRiskCheck && (trigger === 'payment_paid' || trigger === 'review_gift')) {
+          const riskDecision = await this.buyerRiskCheck({
+            adminId,
+            accountId: order.accountId,
+            buyerRef: order.buyerId,
+            orderNo: order.orderNo,
+            itemTitle: order.itemTitle,
+            trigger,
+          });
+          if (riskDecision.decision === 'block') {
+            return this.finish(trigger, order.orderNo, { trigger, orderNo: order.orderNo, status: 'blocked', reason: riskDecision.reason ?? 'BUYER_BLACKLISTED' }, adminId, order.accountId, requestId, traceId);
+          }
+          if (riskDecision.decision === 'manual_review') {
+            return this.finish(trigger, order.orderNo, { trigger, orderNo: order.orderNo, status: 'manual_review', reason: riskDecision.reason ?? 'BUYER_GREYLIST_REVIEW' }, adminId, order.accountId, requestId, traceId);
+          }
         }
       }
       let effectiveOrder = order;

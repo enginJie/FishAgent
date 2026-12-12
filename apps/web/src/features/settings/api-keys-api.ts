@@ -37,6 +37,8 @@ export const API_KEY_SCOPE_OPTIONS = [
   { value: 'market:read', label: '选品与历史价只读', group: '选品与盯盘' },
   { value: 'market:write', label: '监控规则管理', group: '选品与盯盘' },
   { value: 'market:engage', label: '捡漏首条问询', group: '选品与盯盘' },
+  { value: 'ops:read', label: '经营中心只读（风控/账本/日报）', group: '经营中心' },
+  { value: 'ops:write', label: '经营中心写入（风控/账本/流量）', group: '经营中心' },
   { value: 'workspace:run', label: 'Workspace Agent 执行', group: 'AI 运营' },
 ] as const;
 
