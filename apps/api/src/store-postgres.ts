@@ -1180,6 +1180,61 @@ export class PostgresStore implements Store {
     return this.getProduct(input.adminId, input.productId);
   }
 
+  async deleteLocalProductDraft(input: { adminId: string; productId: string }): Promise<ProductRecord | undefined> {
+    const existing = await this.getProduct(input.adminId, input.productId);
+    if (!existing) {
+      const check = await this.pool.query('select account_id from products.products where id=$1', [input.productId]);
+      if (check.rows[0]) throw new Error('ACCOUNT_SCOPE_FORBIDDEN');
+      return undefined;
+    }
+    const client = await this.pool.connect();
+    try {
+      await client.query('begin');
+      const locked = await client.query(
+        'select id, account_id, status, source, external_product_ref from products.products where id=$1 for update',
+        [input.productId],
+      );
+      const row = locked.rows[0] as Row | undefined;
+      if (!row) {
+        await client.query('rollback');
+        return undefined;
+      }
+      if (!(await this.hasAccountScope(input.adminId, String(row.account_id)))) {
+        throw new Error('ACCOUNT_SCOPE_FORBIDDEN');
+      }
+      const status = String(row.status ?? '');
+      const source = String(row.source ?? 'local');
+      const externalRef = typeof row.external_product_ref === 'string' ? row.external_product_ref.trim() : '';
+      if (status !== 'draft' || Boolean(externalRef) || source === 'xianyu') {
+        throw new Error('PRODUCT_DELETE_NOT_ALLOWED');
+      }
+      const linkedOrders = await client.query('select 1 from orders.orders where product_id=$1 limit 1', [input.productId]);
+      if (linkedOrders.rows[0]) {
+        throw new Error('PRODUCT_HAS_ORDERS');
+      }
+      await client.query('delete from coupons.coupon_bindings where product_id=$1', [input.productId]);
+      await client.query('delete from products.automation_configs where product_id=$1', [input.productId]);
+      await client.query('delete from products.product_skus where product_id=$1', [input.productId]);
+      await client.query('delete from products.asset_refs where product_id=$1', [input.productId]);
+      const runsTable = await client.query(`select to_regclass('messages.auto_reply_runs') as tbl`);
+      if (runsTable.rows[0]?.tbl) {
+        await client.query('update messages.auto_reply_runs set product_id=null where product_id=$1', [input.productId]);
+      }
+      const dealsTable = await client.query(`select to_regclass('market.deal_events') as tbl`);
+      if (dealsTable.rows[0]?.tbl) {
+        await client.query('update market.deal_events set converted_product_id=null where converted_product_id=$1', [input.productId]);
+      }
+      await client.query('delete from products.products where id=$1', [input.productId]);
+      await client.query('commit');
+      return existing;
+    } catch (error) {
+      await client.query('rollback').catch(() => undefined);
+      throw error;
+    } finally {
+      client.release();
+    }
+  }
+
   async upsertExternalProduct(input: { adminId: string; accountId: string; item: XianyuProductItem; syncedAt: string }): Promise<ProductUpsertResult> {
     if (!(await this.hasAccountScope(input.adminId, input.accountId))) throw new Error('ACCOUNT_SCOPE_FORBIDDEN');
     const knownRefs = [...new Set([input.item.externalProductRef, ...(input.item.externalProductRefs ?? [])]

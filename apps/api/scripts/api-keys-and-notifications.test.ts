@@ -60,15 +60,48 @@ async function startTestApp(notificationFetch?: typeof fetch) {
   return { runtime, baseUrl };
 }
 
-test('resolveRouteAuthPolicy enforces fail-closed session_only on sensitive routes', () => {
+test('resolveRouteAuthPolicy enforces fail-closed session_only on sensitive routes and fixes product/agent policies', () => {
+  // Strictly session_only sensitive routes
   assert.deepEqual(resolveRouteAuthPolicy('POST', '/api/v1/auth/api-keys'), { mode: 'session_only' });
   assert.deepEqual(resolveRouteAuthPolicy('GET', '/api/v1/auth/invites'), { mode: 'session_only' });
+  assert.deepEqual(resolveRouteAuthPolicy('POST', '/api/v1/auth/cookie-login'), { mode: 'session_only' });
   assert.deepEqual(resolveRouteAuthPolicy('POST', '/api/v1/accounts/password-login'), { mode: 'session_only' });
+  assert.deepEqual(resolveRouteAuthPolicy('GET', '/api/v1/accounts/password-login/pending'), { mode: 'session_only' });
+  assert.deepEqual(resolveRouteAuthPolicy('GET', '/api/v1/accounts/acc-1/password-login/saved'), { mode: 'session_only' });
+  assert.deepEqual(resolveRouteAuthPolicy('POST', '/api/v1/accounts/acc-1/password-login/retry'), { mode: 'session_only' });
+  assert.deepEqual(resolveRouteAuthPolicy('GET', '/api/v1/accounts/acc-1/credential'), { mode: 'session_only' });
+  assert.deepEqual(resolveRouteAuthPolicy('POST', '/api/v1/accounts/acc-1/login-sessions'), { mode: 'session_only' });
   assert.deepEqual(resolveRouteAuthPolicy('GET', '/api/v1/settings/openai'), { mode: 'session_only' });
+  assert.deepEqual(resolveRouteAuthPolicy('POST', '/api/v1/settings/openai/routing'), { mode: 'session_only' });
+  assert.deepEqual(resolveRouteAuthPolicy('GET', '/api/v1/settings/openai/models'), { mode: 'session_only' });
+  assert.deepEqual(resolveRouteAuthPolicy('GET', '/api/v1/settings/unknown'), { mode: 'session_only' });
+  assert.deepEqual(resolveRouteAuthPolicy('GET', '/api/v1/credentials'), { mode: 'session_only' });
+  assert.deepEqual(resolveRouteAuthPolicy('POST', '/api/v1/credentials/cred-1/rotate'), { mode: 'session_only' });
+  assert.deepEqual(resolveRouteAuthPolicy('GET', '/api/v1/verification-sessions'), { mode: 'session_only' });
+  assert.deepEqual(resolveRouteAuthPolicy('POST', '/api/v1/accounts'), { mode: 'session_only' });
+  assert.deepEqual(resolveRouteAuthPolicy('DELETE', '/api/v1/accounts/acc-1'), { mode: 'session_only' });
+  assert.deepEqual(resolveRouteAuthPolicy('GET', '/api/v1/unknown/path'), { mode: 'session_only' });
+
+  // Fixed product xianyu-detail & knowledge-base routes + draft delete
+  assert.deepEqual(resolveRouteAuthPolicy('GET', '/api/v1/products/p1/xianyu-detail'), { mode: 'scope', scope: 'products:read' });
+  assert.deepEqual(resolveRouteAuthPolicy('POST', '/api/v1/products/p1/xianyu-detail/refresh'), { mode: 'scope', scope: 'products:write' });
+  assert.deepEqual(resolveRouteAuthPolicy('GET', '/api/v1/products/p1/xianyu-detail/refresh'), { mode: 'scope', scope: 'products:write' });
+  assert.deepEqual(resolveRouteAuthPolicy('POST', '/api/v1/products/p1/knowledge-base/generate-from-conversations'), { mode: 'scope', scope: 'products:write' });
+  assert.deepEqual(resolveRouteAuthPolicy('POST', '/api/v1/products/p1/knowledge-base/optimize'), { mode: 'scope', scope: 'products:write' });
+  assert.deepEqual(resolveRouteAuthPolicy('POST', '/api/v1/products/p1/knowledge-base/generate'), { mode: 'session_only' });
+  assert.deepEqual(resolveRouteAuthPolicy('POST', '/api/v1/products/p1/knowledge-base/redact'), { mode: 'session_only' });
+  assert.deepEqual(resolveRouteAuthPolicy('DELETE', '/api/v1/products/p1'), { mode: 'scope', scope: 'products:write' });
+
+  // Non-secret auto-reply agent settings + account operational endpoints
+  assert.deepEqual(resolveRouteAuthPolicy('GET', '/api/v1/settings/agent'), { mode: 'scope', scope: 'messages:read' });
+  assert.deepEqual(resolveRouteAuthPolicy('PATCH', '/api/v1/settings/agent'), { mode: 'scope', scope: 'messages:write' });
+  assert.deepEqual(resolveRouteAuthPolicy('POST', '/api/v1/accounts/acc-1/connection/verify'), { mode: 'scope', scope: 'ops:write' });
+  assert.deepEqual(resolveRouteAuthPolicy('POST', '/api/v1/accounts/risk-notifications/n1/read'), { mode: 'scope', scope: 'notifications:write' });
+
+  // Existing policies preserved
   assert.deepEqual(resolveRouteAuthPolicy('GET', '/api/v1/accounts'), { mode: 'scope', scope: 'accounts:read' });
   assert.deepEqual(resolveRouteAuthPolicy('POST', '/api/v1/notifications/inbox/poll'), { mode: 'scope', scope: 'notifications:read' });
   assert.deepEqual(resolveRouteAuthPolicy('POST', '/api/v1/notifications/inbox/ack'), { mode: 'scope', scope: 'notifications:write' });
-  assert.deepEqual(resolveRouteAuthPolicy('GET', '/api/v1/unknown/path'), { mode: 'session_only' });
 });
 
 test('quiet hours delays non-critical notifications and bypasses critical', () => {
@@ -392,6 +425,217 @@ test('WeCom微工作台 token refresh + news card, Webhook HMAC signature & priv
       body: JSON.stringify({ channelId: inboxId, limit: 10 }),
     });
     assert.equal(((await pollAgainRes.json()) as { data: { items: unknown[] } }).data.items.length, 0);
+  } finally {
+    await runtime.close();
+  }
+});
+
+test('API Key allows non-secret settings/agent, restricts secrets on notifications/market-policy, fixes coupon batch account scoping, and enforces safe local draft deletion', async () => {
+  const { runtime, baseUrl } = await startTestApp();
+  try {
+    const owner = await bootstrapAdmin(baseUrl, 'guard-owner@example.com');
+    const acc1 = ((await (await fetch(`${baseUrl}/api/v1/accounts`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', cookie: owner.cookie, 'x-csrf-token': owner.csrf, 'idempotency-key': 'g-acc-1' },
+      body: JSON.stringify({ platform: 'xianyu', sellerRef: 'guard_seller_1', displayName: '授权店铺1' }),
+    })).json()) as { data: { id: string } }).data;
+    const acc2 = ((await (await fetch(`${baseUrl}/api/v1/accounts`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', cookie: owner.cookie, 'x-csrf-token': owner.csrf, 'idempotency-key': 'g-acc-2' },
+      body: JSON.stringify({ platform: 'xianyu', sellerRef: 'guard_seller_2', displayName: '隔离店铺2' }),
+    })).json()) as { data: { id: string } }).data;
+
+    const fullKey = ((await (await fetch(`${baseUrl}/api/v1/auth/api-keys`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', cookie: owner.cookie, 'x-csrf-token': owner.csrf },
+      body: JSON.stringify({
+        name: 'Scoped Full Key',
+        scopes: ['accounts:read', 'products:read', 'products:write', 'coupons:read', 'coupons:write', 'messages:read', 'messages:write', 'market:read', 'market:write', 'notifications:read', 'notifications:write'],
+        accountIds: [acc1.id],
+      }),
+    })).json()) as { data: { secret: string } }).data.secret;
+
+    const readOnlyProductsKey = ((await (await fetch(`${baseUrl}/api/v1/auth/api-keys`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', cookie: owner.cookie, 'x-csrf-token': owner.csrf },
+      body: JSON.stringify({ name: 'ReadOnly Products Key', scopes: ['products:read'], accountIds: [acc1.id] }),
+    })).json()) as { data: { secret: string } }).data.secret;
+
+    // 1. /api/v1/settings/agent GET & PATCH via API Key (without explicit Idempotency-Key), while openai/credentials stay session_only
+    const getAgentRes = await fetch(`${baseUrl}/api/v1/settings/agent?accountId=${acc1.id}`, {
+      headers: { authorization: `Bearer ${fullKey}` },
+    });
+    assert.equal(getAgentRes.status, 200);
+    const agentSettings = ((await getAgentRes.json()) as { data: { configVersion: number; enabled: boolean } }).data;
+
+    const patchAgentRes = await fetch(`${baseUrl}/api/v1/settings/agent`, {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${fullKey}` },
+      body: JSON.stringify({ accountId: acc1.id, expectedVersion: agentSettings.configVersion, enabled: !agentSettings.enabled, sendDelaySeconds: 15 }),
+    });
+    assert.equal(patchAgentRes.status, 200);
+    assert.equal(((await patchAgentRes.json()) as { data: { sendDelaySeconds: number } }).data.sendDelaySeconds, 15);
+
+    const acc2AgentDenied = await fetch(`${baseUrl}/api/v1/settings/agent?accountId=${acc2.id}`, {
+      headers: { authorization: `Bearer ${fullKey}` },
+    });
+    assert.equal(acc2AgentDenied.status, 403);
+
+    const openaiDenied = await fetch(`${baseUrl}/api/v1/settings/openai?accountId=${acc1.id}`, {
+      headers: { authorization: `Bearer ${fullKey}` },
+    });
+    assert.equal(openaiDenied.status, 403);
+    assert.equal(((await openaiDenied.json()) as { error: { code: string } }).error.code, 'SESSION_AUTH_REQUIRED');
+
+    // 2. Notification channel non-secret update allowed, secret update blocked for API key
+    const chRes = await fetch(`${baseUrl}/api/v1/notifications/channels`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', cookie: owner.cookie, 'x-csrf-token': owner.csrf },
+      body: JSON.stringify({ name: 'Inbox', kind: 'hermes_inbox', config: { label: 'init' }, eventTypes: ['account.risk'] }),
+    });
+    const channelId = ((await chRes.json()) as { data: { channel: { id: string } } }).data.channel.id;
+    const chPatchOk = await fetch(`${baseUrl}/api/v1/notifications/channels/${channelId}`, {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${fullKey}` },
+      body: JSON.stringify({ enabled: false }),
+    });
+    assert.equal(chPatchOk.status, 200);
+    const chSecretBlocked = await fetch(`${baseUrl}/api/v1/notifications/channels/${channelId}`, {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${fullKey}` },
+      body: JSON.stringify({ secret: 'injected-secret' }),
+    });
+    assert.equal(chSecretBlocked.status, 403);
+    assert.equal(((await chSecretBlocked.json()) as { error: { code: string } }).error.code, 'SESSION_AUTH_REQUIRED');
+
+    // 3. Market policy non-secret update allowed, proxyUrl blocked for API key
+    const mpOk = await fetch(`${baseUrl}/api/v1/accounts/${acc1.id}/market-policy`, {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${fullKey}` },
+      body: JSON.stringify({ allowMarketScan: true }),
+    });
+    assert.equal(mpOk.status, 200);
+    const mpProxyBlocked = await fetch(`${baseUrl}/api/v1/accounts/${acc1.id}/market-policy`, {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${fullKey}` },
+      body: JSON.stringify({ proxyUrl: 'http://203.0.113.10:8080' }),
+    });
+    assert.equal(mpProxyBlocked.status, 403);
+    assert.equal(((await mpProxyBlocked.json()) as { error: { code: string } }).error.code, 'SESSION_AUTH_REQUIRED');
+
+    // 4. Coupon batch mutations with restricted accountIds work on acc1 and reject acc2
+    const batch1 = ((await (await fetch(`${baseUrl}/api/v1/coupons/batches`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${fullKey}` },
+      body: JSON.stringify({ accountId: acc1.id, label: '批次A', purpose: 'data' }),
+    })).json()) as { data: { batchId: string } }).data;
+    const batch2 = ((await (await fetch(`${baseUrl}/api/v1/coupons/batches`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', cookie: owner.cookie, 'x-csrf-token': owner.csrf, 'idempotency-key': 'b2-create' },
+      body: JSON.stringify({ accountId: acc2.id, label: '批次B', purpose: 'data' }),
+    })).json()) as { data: { batchId: string } }).data;
+
+    const batch1Patch = await fetch(`${baseUrl}/api/v1/coupons/batches/${batch1.batchId}`, {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${fullKey}` },
+      body: JSON.stringify({ label: '批次A-更新', status: 'active' }),
+    });
+    assert.equal(batch1Patch.status, 200);
+    const batch1Import = await fetch(`${baseUrl}/api/v1/coupons/batches/${batch1.batchId}/items/import`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${fullKey}` },
+      body: JSON.stringify({ items: ['CODE-001', 'CODE-002'] }),
+    });
+    assert.equal(batch1Import.status, 200);
+    const batch2Denied = await fetch(`${baseUrl}/api/v1/coupons/batches/${batch2.batchId}`, {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${fullKey}` },
+      body: JSON.stringify({ label: '越权修改' }),
+    });
+    assert.equal(batch2Denied.status, 403);
+
+    // 5. Safe local draft deletion + xianyu-detail refresh scope check
+    const draft1 = ((await (await fetch(`${baseUrl}/api/v1/products`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${fullKey}` },
+      body: JSON.stringify({ accountId: acc1.id, title: '本地测试草稿', priceMinor: 1990 }),
+    })).json()) as { data: { id: string } }).data;
+
+    // Bind coupon & automation to draft1, then verify safe delete cleans them up
+    assert.equal((await fetch(`${baseUrl}/api/v1/coupons/batches/${batch1.batchId}/bind`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${fullKey}` },
+      body: JSON.stringify({ productId: draft1.id }),
+    })).status, 200);
+    assert.equal((await fetch(`${baseUrl}/api/v1/products/${draft1.id}/automation`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${fullKey}`, 'if-match-version': '1' },
+      body: JSON.stringify({ config: { reviewReminder: { enabled: true, firstDelayMinutes: 60, repeatIntervalMinutes: 60, maxReminders: 1, message: '欢迎好评' } } }),
+    })).status, 200);
+
+    // Read-only key cannot trigger ?refresh=true on xianyu-detail
+    const refreshDenied = await fetch(`${baseUrl}/api/v1/products/${draft1.id}/xianyu-detail?refresh=true`, {
+      headers: { authorization: `Bearer ${readOnlyProductsKey}` },
+    });
+    assert.equal(refreshDenied.status, 403);
+    assert.equal(((await refreshDenied.json()) as { error: { code: string } }).error.code, 'API_KEY_SCOPE_FORBIDDEN');
+
+    // Delete unpublished local draft -> succeeds
+    const deleteDraftRes = await fetch(`${baseUrl}/api/v1/products/${draft1.id}`, {
+      method: 'DELETE',
+      headers: { authorization: `Bearer ${fullKey}` },
+    });
+    assert.equal(deleteDraftRes.status, 200);
+    assert.equal(((await deleteDraftRes.json()) as { data: { deleted: boolean } }).data.deleted, true);
+    assert.equal((await fetch(`${baseUrl}/api/v1/products/${draft1.id}`, { headers: { authorization: `Bearer ${fullKey}` } })).status, 404);
+
+    // Published product cannot be deleted -> 409 PRODUCT_DELETE_NOT_ALLOWED
+    const published = await runtime.store.createProduct({
+      adminId: owner.adminId,
+      accountId: acc1.id,
+      externalProductRef: '9988776655',
+      title: '已上架商品',
+      priceMinor: 9900,
+      status: 'published',
+    });
+    const deletePublishedRes = await fetch(`${baseUrl}/api/v1/products/${published.id}`, {
+      method: 'DELETE',
+      headers: { authorization: `Bearer ${fullKey}` },
+    });
+    assert.equal(deletePublishedRes.status, 409);
+    assert.equal(((await deletePublishedRes.json()) as { error: { code: string } }).error.code, 'PRODUCT_DELETE_NOT_ALLOWED');
+
+    // Local draft linked to an order cannot be deleted -> 409 PRODUCT_HAS_ORDERS
+    const orderDraft = await runtime.store.createProduct({
+      adminId: owner.adminId,
+      accountId: acc1.id,
+      title: '带订单草稿',
+      priceMinor: 2000,
+      status: 'draft',
+    });
+    await runtime.store.createOrder({
+      adminId: owner.adminId,
+      order: {
+        orderNo: 'ORD-DRAFT-LOCK-1',
+        accountId: acc1.id,
+        buyerId: 'buyer_123',
+        itemId: 'local_item',
+        itemTitle: '带订单草稿',
+        productId: orderDraft.id,
+        amountMinor: 2000,
+        paymentStatus: 'paid',
+        orderStatus: 'open',
+        deliveryStatus: 'pending',
+        afterSalesStatus: 'none',
+        deliveryType: 'manual',
+      },
+    });
+    const deleteOrderDraftRes = await fetch(`${baseUrl}/api/v1/products/${orderDraft.id}`, {
+      method: 'DELETE',
+      headers: { authorization: `Bearer ${fullKey}` },
+    });
+    assert.equal(deleteOrderDraftRes.status, 409);
+    assert.equal(((await deleteOrderDraftRes.json()) as { error: { code: string } }).error.code, 'PRODUCT_HAS_ORDERS');
   } finally {
     await runtime.close();
   }

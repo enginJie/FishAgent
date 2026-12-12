@@ -58,6 +58,7 @@ import { XianyuProductAutomationExecutionAdapter } from './product-automation-xi
 import { conversationRefreshMode, messageRefreshMode } from './messages-loading-policy.js';
 import { CouponAssetService } from './coupon-assets.js';
 import { ProductPublishService } from './product-publish.js';
+import { resolvePublishImages } from './product-publish-images.js';
 import { ProductKnowledgeBaseService } from './product-knowledge-base.js';
 import { classifyXianyuFailure } from './xianyu-account-health.js';
 import { PiSkillManager, PiSkillError } from './pi-skills.js';
@@ -1148,6 +1149,9 @@ async function dispatch(runtime: AppRuntime, ctx: RequestContext, response: Serv
     return { statusCode: 200, body: success(ctx, { items: await notifications.listChannels(authContext.admin.id) }).body };
   }
   if (ctx.path === '/api/v1/notifications/channels' && ctx.method === 'POST') {
+    if (authContext.authMethod === 'api_key' && ctx.body.secret !== undefined) {
+      throw new ServiceError(403, 'SESSION_AUTH_REQUIRED', '配置通知渠道密钥需要浏览器会话认证');
+    }
     const channel = await notifications.createChannel({
       adminId: authContext.admin.id,
       name: String(ctx.body.name ?? ''),
@@ -1175,6 +1179,9 @@ async function dispatch(runtime: AppRuntime, ctx: RequestContext, response: Serv
   }
   const notificationChannelMatch = ctx.path.match(/^\/api\/v1\/notifications\/channels\/([^/]+)$/);
   if (notificationChannelMatch && ctx.method === 'PATCH') {
+    if (authContext.authMethod === 'api_key' && ctx.body.secret !== undefined) {
+      throw new ServiceError(403, 'SESSION_AUTH_REQUIRED', '修改或清空通知渠道密钥需要浏览器会话认证');
+    }
     const channel = await notifications.updateChannel({
       adminId: authContext.admin.id,
       channelId: decodeURIComponent(notificationChannelMatch[1]),
@@ -1231,6 +1238,9 @@ async function dispatch(runtime: AppRuntime, ctx: RequestContext, response: Serv
       return { statusCode: 200, body: success(ctx, { policy: await market.getAccountPolicy(authContext.admin.id, accountId) }).body };
     }
     if (ctx.method === 'PATCH') {
+      if (authContext.authMethod === 'api_key' && ctx.body.proxyUrl !== undefined) {
+        throw new ServiceError(403, 'SESSION_AUTH_REQUIRED', '配置或清除账号加密代理凭据需要浏览器会话认证');
+      }
       const policy = await market.updateAccountPolicy({
         adminId: authContext.admin.id,
         accountId,
@@ -1832,6 +1842,11 @@ async function dispatch(runtime: AppRuntime, ctx: RequestContext, response: Serv
   const growthJobActionMatch = ctx.path.match(/^\/api\/v1\/ops\/growth\/jobs\/([^/]+)\/(approve|reject)$/);
   if (growthJobActionMatch && ctx.method === 'POST') {
     const jobId = decodeURIComponent(growthJobActionMatch[1]);
+    if (authContext.authMethod === 'api_key' && authContext.restrictedAccountIds) {
+      const jobs = await opsGrowth.listJobs(authContext.admin.id, { limit: 200 });
+      const targetJob = jobs.find((item) => item.id === jobId);
+      if (targetJob) assertApiKeyAccountAllowed(authContext, targetJob.accountId);
+    }
     const job = growthJobActionMatch[2] === 'approve'
       ? await opsGrowth.approveJob({ adminId: authContext.admin.id, jobId, requestId: ctx.requestId, traceId: ctx.traceId })
       : await opsGrowth.rejectJob(authContext.admin.id, jobId, ctx.requestId, ctx.traceId);
@@ -1936,7 +1951,7 @@ async function dispatch(runtime: AppRuntime, ctx: RequestContext, response: Serv
     return { statusCode: 200, body: success(ctx, await runtime.autoReplyAgentSettings.get(authContext.admin.id, accountId)).body };
   }
   if (ctx.path === '/api/v1/settings/agent' && ctx.method === 'PATCH') {
-    const key = requireIdempotencyKey(ctx);
+    const key = requireIdempotencyKey(ctx, authContext);
     const result = await idempotent(store, {
       scope: `${authContext.admin.id}:settings:agent:${String(ctx.body.accountId ?? '').trim()}`,
       key,
@@ -2155,6 +2170,7 @@ async function dispatch(runtime: AppRuntime, ctx: RequestContext, response: Serv
   if (conversationMessagesMatch && ctx.method === 'GET') {
     const conversationId = decodeURIComponent(conversationMessagesMatch[1]);
     const local = await messages.getConversation(authContext.admin.id, conversationId);
+    assertApiKeyAccountAllowed(authContext, local.accountId);
     const query = parseMessageListQuery(ctx.query);
     const history = decodeMessageHistoryCursor(query.beforeCursor);
     if (query.beforeCursor !== undefined && !history) throw new ServiceError(422, 'VALIDATION_FAILED', 'beforeCursor is invalid');
@@ -2398,6 +2414,11 @@ async function dispatch(runtime: AppRuntime, ctx: RequestContext, response: Serv
   }
   const riskNotificationMatch = ctx.path.match(/^\/api\/v1\/accounts\/risk-notifications\/([0-9a-f-]+)\/read$/i);
   if (riskNotificationMatch && ctx.method === 'POST') {
+    if (authContext.authMethod === 'api_key' && authContext.restrictedAccountIds) {
+      const notificationsList = await store.listRiskNotifications(authContext.admin.id);
+      const target = notificationsList.find((item) => item.id === riskNotificationMatch[1]);
+      if (target) assertApiKeyAccountAllowed(authContext, target.accountId);
+    }
     return mutation(runtime, ctx, authContext, undefined, async () => success(ctx, { acknowledged: await store.acknowledgeRiskNotification(authContext.admin.id, riskNotificationMatch[1]) }));
   }
   const accountMatch = ctx.path.match(/^\/api\/v1\/accounts\/([^/]+)(?:\/(scopes|connection|connection\/verify))?$/);
@@ -2589,27 +2610,30 @@ async function dispatch(runtime: AppRuntime, ctx: RequestContext, response: Serv
   if (couponBatchMatch) {
     const batchId = decodeURIComponent(couponBatchMatch[1]);
     const action = couponBatchMatch[2];
+    const existingBatch = await store.getCouponBatch(authContext.admin.id, batchId);
+    if (existingBatch) assertApiKeyAccountAllowed(authContext, existingBatch.accountId);
+    const batchAccountId = existingBatch?.accountId;
     if (!action && ctx.method === 'GET') return { statusCode: 200, body: success(ctx, await coupons.get(authContext.admin.id, batchId)).body };
     if (!action && (ctx.method === 'PATCH' || ctx.method === 'PUT')) {
-      return mutation(runtime, ctx, authContext, batchId, async () => success(ctx, await coupons.update({ adminId: authContext.admin.id, batchId, patch: { label: optionalString(ctx.body.label), purpose: optionalString(ctx.body.purpose), status: optionalString(ctx.body.status) as never, metadata: readCouponMetadata(ctx.body.metadata) }, requestId: ctx.requestId, traceId: ctx.traceId })));
+      return mutation(runtime, ctx, authContext, batchAccountId, async () => success(ctx, await coupons.update({ adminId: authContext.admin.id, batchId, patch: { label: optionalString(ctx.body.label), purpose: optionalString(ctx.body.purpose), status: optionalString(ctx.body.status) as never, metadata: readCouponMetadata(ctx.body.metadata) }, requestId: ctx.requestId, traceId: ctx.traceId })));
     }
     if (!action && ctx.method === 'DELETE') {
-      return mutation(runtime, ctx, authContext, batchId, async () => success(ctx, await coupons.delete({ adminId: authContext.admin.id, batchId, requestId: ctx.requestId, traceId: ctx.traceId })));
+      return mutation(runtime, ctx, authContext, batchAccountId, async () => success(ctx, await coupons.delete({ adminId: authContext.admin.id, batchId, requestId: ctx.requestId, traceId: ctx.traceId })));
     }
     if (action === 'items/import' && ctx.method === 'POST') {
-      return mutation(runtime, ctx, authContext, batchId, async () => {
+      return mutation(runtime, ctx, authContext, batchAccountId, async () => {
         const items = Array.isArray(ctx.body.items) ? ctx.body.items.filter((item): item is string => typeof item === 'string') : [];
         return success(ctx, await coupons.importItems({ adminId: authContext.admin.id, batchId, contents: items, requestId: ctx.requestId, traceId: ctx.traceId }));
       });
     }
     if (action === 'bind' && ctx.method === 'POST') {
-      return mutation(runtime, ctx, authContext, batchId, async () => success(ctx, await coupons.bind({ adminId: authContext.admin.id, batchId, productId: String(ctx.body.productId ?? ''), requestId: ctx.requestId, traceId: ctx.traceId })));
+      return mutation(runtime, ctx, authContext, batchAccountId, async () => success(ctx, await coupons.bind({ adminId: authContext.admin.id, batchId, productId: String(ctx.body.productId ?? ''), requestId: ctx.requestId, traceId: ctx.traceId })));
     }
     if (action === 'unbind' && ctx.method === 'POST') {
-      return mutation(runtime, ctx, authContext, batchId, async () => success(ctx, await coupons.unbind({ adminId: authContext.admin.id, batchId, productId: String(ctx.body.productId ?? ''), requestId: ctx.requestId, traceId: ctx.traceId })));
+      return mutation(runtime, ctx, authContext, batchAccountId, async () => success(ctx, await coupons.unbind({ adminId: authContext.admin.id, batchId, productId: String(ctx.body.productId ?? ''), requestId: ctx.requestId, traceId: ctx.traceId })));
     }
     if (action === 'void' && ctx.method === 'POST') {
-      return mutation(runtime, ctx, authContext, batchId, async () => success(ctx, await coupons.void({ adminId: authContext.admin.id, batchId, requestId: ctx.requestId, traceId: ctx.traceId })));
+      return mutation(runtime, ctx, authContext, batchAccountId, async () => success(ctx, await coupons.void({ adminId: authContext.admin.id, batchId, requestId: ctx.requestId, traceId: ctx.traceId })));
     }
   }
   const couponContentMatch = ctx.path.match(/^\/api\/v1\/coupons\/([^/]+)\/content$/);
@@ -2622,6 +2646,8 @@ async function dispatch(runtime: AppRuntime, ctx: RequestContext, response: Serv
   const couponAssetMatch = ctx.path.match(/^\/api\/v1\/coupons\/batches\/([^/]+)\/assets\/([^/]+)$/);
   if (couponAssetMatch && (ctx.method === 'GET' || ctx.method === 'HEAD')) {
     const batchId = decodeURIComponent(couponAssetMatch[1]);
+    const existingBatch = await store.getCouponBatch(authContext.admin.id, batchId);
+    if (existingBatch) assertApiKeyAccountAllowed(authContext, existingBatch.accountId);
     const assetId = decodeURIComponent(couponAssetMatch[2]);
     const resolved = await coupons.getAsset({ adminId: authContext.admin.id, batchId, assetId });
     if (!resolved) return { statusCode: 404, body: failure(ctx, 404, 'NOT_FOUND', 'coupon image not found').body };
@@ -2640,6 +2666,8 @@ async function dispatch(runtime: AppRuntime, ctx: RequestContext, response: Serv
   const productDetailAssetMatch = ctx.path.match(/^\/api\/v1\/products\/([^/]+)\/detail\/assets\/([^/]+)$/);
   if (productDetailAssetMatch && (ctx.method === 'GET' || ctx.method === 'HEAD')) {
     const productId = decodeURIComponent(productDetailAssetMatch[1]);
+    const existingProduct = await store.getProduct(authContext.admin.id, productId);
+    if (existingProduct) assertApiKeyAccountAllowed(authContext, existingProduct.accountId);
     const assetId = decodeURIComponent(productDetailAssetMatch[2]);
     const resolved = await runtime.xianyuItemDetail.getAsset({ adminId: authContext.admin.id, productId, assetId });
     if (!resolved) return { statusCode: 404, body: failure(ctx, 404, 'NOT_FOUND', 'product image not found').body };
@@ -2659,7 +2687,12 @@ async function dispatch(runtime: AppRuntime, ctx: RequestContext, response: Serv
   const productDetailMatch = ctx.path.match(/^\/api\/v1\/products\/([^/]+)\/(?:xianyu-detail|detail)(?:\/refresh)?$/);
   if (productDetailMatch && (ctx.method === 'GET' || ctx.method === 'POST')) {
     const productId = decodeURIComponent(productDetailMatch[1]);
+    const existingProduct = await store.getProduct(authContext.admin.id, productId);
+    if (existingProduct) assertApiKeyAccountAllowed(authContext, existingProduct.accountId);
     const refresh = ctx.path.endsWith('/refresh') || ctx.query.refresh === '1' || ctx.query.refresh === 'true' || ctx.method === 'POST';
+    if (refresh && authContext.authMethod === 'api_key' && !authContext.apiKeyScopes?.has('products:write')) {
+      throw new ServiceError(403, 'API_KEY_SCOPE_FORBIDDEN', 'missing required api key scope: products:write', { requiredScope: 'products:write' });
+    }
     const read = () => runtime.xianyuItemDetail.get({
       adminId: authContext.admin.id,
       productId,
@@ -2671,11 +2704,18 @@ async function dispatch(runtime: AppRuntime, ctx: RequestContext, response: Serv
       requestId: ctx.requestId,
       traceId: ctx.traceId,
     });
-    if (ctx.method === 'POST') return mutation(runtime, ctx, authContext, undefined, async () => success(ctx, await read()));
+    if (ctx.method === 'POST') return mutation(runtime, ctx, authContext, existingProduct?.accountId, async () => success(ctx, await read()));
     return { statusCode: 200, body: success(ctx, await read()).body };
   }
   const productAutomationMatch = ctx.path.match(/^\/api\/v1\/products\/([^/]+)\/automation$/);
   if (ctx.path === '/api/v1/products/automation/batch' && ctx.method === 'POST') {
+    if (authContext.authMethod === 'api_key' && authContext.restrictedAccountIds && Array.isArray(ctx.body.productIds)) {
+      for (const rawId of ctx.body.productIds) {
+        if (typeof rawId !== 'string') continue;
+        const item = await store.getProduct(authContext.admin.id, rawId);
+        if (item) assertApiKeyAccountAllowed(authContext, item.accountId);
+      }
+    }
     return mutation(runtime, ctx, authContext, undefined, async () => {
       const result = await productAutomation.updateBatch({ adminId: authContext.admin.id, productIds: ctx.body.productIds, expectedConfigVersions: ctx.body.expectedConfigVersions, config: ctx.body.config, requestId: ctx.requestId, traceId: ctx.traceId });
       return success(ctx, result);
@@ -2683,12 +2723,16 @@ async function dispatch(runtime: AppRuntime, ctx: RequestContext, response: Serv
   }
   if (productAutomationMatch && ctx.method === 'GET') {
     const productId = decodeURIComponent(productAutomationMatch[1]);
+    const existingProduct = await store.getProduct(authContext.admin.id, productId);
+    if (existingProduct) assertApiKeyAccountAllowed(authContext, existingProduct.accountId);
     return { statusCode: 200, body: success(ctx, await productAutomation.get(authContext.admin.id, productId)).body };
   }
   if (productAutomationMatch && (ctx.method === 'PUT' || ctx.method === 'PATCH')) {
     const productId = decodeURIComponent(productAutomationMatch[1]);
+    const existingProduct = await store.getProduct(authContext.admin.id, productId);
+    if (existingProduct) assertApiKeyAccountAllowed(authContext, existingProduct.accountId);
     const expectedConfigVersion = parseExpectedProductVersion(ctx);
-    return mutation(runtime, ctx, authContext, undefined, async () => {
+    return mutation(runtime, ctx, authContext, existingProduct?.accountId, async () => {
       const saved = await productAutomation.update({ adminId: authContext.admin.id, productId, expectedConfigVersion, config: ctx.body.config, requestId: ctx.requestId, traceId: ctx.traceId });
       return success(ctx, saved);
     });
@@ -2697,6 +2741,7 @@ async function dispatch(runtime: AppRuntime, ctx: RequestContext, response: Serv
     const accountId = optionalString(ctx.body.accountId);
     return mutation(runtime, ctx, authContext, accountId, async () => {
       if (!accountId) throw new ServiceError(422, 'VALIDATION_FAILED', 'accountId is required');
+      const images = await resolvePublishImages(ctx.body.images);
       const published = await runtime.productPublisher.publish({
         adminId: authContext.admin.id,
         accountId,
@@ -2709,7 +2754,7 @@ async function dispatch(runtime: AppRuntime, ctx: RequestContext, response: Serv
         postageMinor: parseOptionalPublishMinor(ctx.body.postageMinor ?? ctx.body.postage),
         location: parsePublishLocation(ctx.body.location),
         specOverrides: parsePublishSpecOverrides(ctx.body.specOverrides),
-        images: readPublishImages(ctx.body.images),
+        images,
         requestId: ctx.requestId,
         traceId: ctx.traceId,
       });
@@ -2720,12 +2765,13 @@ async function dispatch(runtime: AppRuntime, ctx: RequestContext, response: Serv
     const accountId = optionalString(ctx.body.accountId);
     return mutation(runtime, ctx, authContext, accountId, async () => {
       if (!accountId) throw new ServiceError(422, 'VALIDATION_FAILED', 'accountId is required');
+      const images = await resolvePublishImages(ctx.body.images);
       const preview = await runtime.productPublisher.preview({
         adminId: authContext.admin.id,
         accountId,
         title: String(ctx.body.title ?? ''),
         description: String(ctx.body.description ?? ''),
-        images: readPublishImages(ctx.body.images),
+        images,
         requestId: ctx.requestId,
         traceId: ctx.traceId,
       });
@@ -2743,8 +2789,10 @@ async function dispatch(runtime: AppRuntime, ctx: RequestContext, response: Serv
   const productKnowledgeBaseActionMatch = ctx.path.match(/^\/api\/v1\/products\/([^/]+)\/knowledge-base\/(generate-from-conversations|optimize)$/);
   if (productKnowledgeBaseActionMatch && ctx.method === 'POST') {
     const productId = decodeURIComponent(productKnowledgeBaseActionMatch[1]);
+    const existingProduct = await store.getProduct(authContext.admin.id, productId);
+    if (existingProduct) assertApiKeyAccountAllowed(authContext, existingProduct.accountId);
     const accountId = optionalString(ctx.body.accountId);
-    return mutation(runtime, ctx, authContext, accountId, async () => {
+    return mutation(runtime, ctx, authContext, accountId ?? existingProduct?.accountId, async () => {
       const input = { adminId: authContext.admin.id, productId, accountId, expectedConfigVersion: parseExpectedProductVersion(ctx), requestId: ctx.requestId, traceId: ctx.traceId };
       const result = productKnowledgeBaseActionMatch[2] === 'optimize'
         ? await runtime.productKnowledgeBase.optimize(input)
@@ -2780,11 +2828,30 @@ async function dispatch(runtime: AppRuntime, ctx: RequestContext, response: Serv
   }
   if (productMatch && ctx.method === 'PATCH') {
     const productId = decodeURIComponent(productMatch[1]);
+    const existingProduct = await store.getProduct(authContext.admin.id, productId);
+    if (existingProduct) assertApiKeyAccountAllowed(authContext, existingProduct.accountId);
     const expectedConfigVersion = parseExpectedProductVersion(ctx);
     const accountId = optionalString(ctx.body.accountId);
-    return mutation(runtime, ctx, authContext, undefined, async () => {
+    return mutation(runtime, ctx, authContext, accountId ?? existingProduct?.accountId, async () => {
       const product = await products.update({ adminId: authContext.admin.id, productId, accountId, expectedConfigVersion, patch: ctx.body, requestId: ctx.requestId, traceId: ctx.traceId });
       return success(ctx, toProductView(product));
+    });
+  }
+  if (productMatch && ctx.method === 'DELETE') {
+    const productId = decodeURIComponent(productMatch[1]);
+    const existingProduct = await store.getProduct(authContext.admin.id, productId);
+    if (existingProduct) assertApiKeyAccountAllowed(authContext, existingProduct.accountId);
+    return mutation(runtime, ctx, authContext, existingProduct?.accountId, async () => {
+      const deleted = await products.deleteDraft({
+        adminId: authContext.admin.id,
+        productId,
+        requestId: ctx.requestId,
+        traceId: ctx.traceId,
+        onDeleted: async (product) => {
+          await runtime.objectStorage.deletePrefix(`products/${product.id}/`);
+        },
+      });
+      return success(ctx, { deleted: true, product: toProductView(deleted) });
     });
   }
 
@@ -3125,11 +3192,6 @@ function parsePublishSpecOverrides(value: unknown): import('./product-publish.js
     ...(typeof item.catName === 'string' && item.catName.trim() ? { catName: item.catName.trim() } : {}),
     ...(typeof item.tbCatId === 'string' && item.tbCatId.trim() ? { tbCatId: item.tbCatId.trim() } : {}),
   }));
-}
-
-function readPublishImages(value: unknown): Array<{ filename: string; contentType: string; data: Buffer }> {
-  const items = Array.isArray(value) ? value : value ? [value] : [];
-  return items.filter((item): item is { filename?: unknown; contentType?: unknown; data: Buffer } => Boolean(item && typeof item === 'object' && Buffer.isBuffer((item as { data?: unknown }).data))).map((item) => ({ filename: String(item.filename ?? 'image'), contentType: String(item.contentType ?? 'application/octet-stream'), data: item.data }));
 }
 
 function parseProductListQuery(query: Record<string, string>): import('./domain.js').ProductListQuery {

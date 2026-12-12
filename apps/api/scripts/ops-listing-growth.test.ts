@@ -240,7 +240,19 @@ test('VS-8 E2E: stale diagnosis, hard-floor enforcement, approval->execution, po
     await client.connect(transport);
     try {
       const { tools } = await client.listTools();
-      assert.equal(tools.length, 41, `expected 41 MCP tools (27 base + 14 ops), got ${tools.length}`);
+      const toolNames = new Set(tools.map((t) => t.name));
+      for (const expectedTool of [
+        'ops_list_stale_listings',
+        'ops_approve_listing_action',
+        'ops_polish_listing',
+        'ops_get_growth_policy',
+        'ops_update_growth_policy',
+        'ops_list_growth_jobs',
+        'ops_reject_listing_action',
+      ]) {
+        assert.ok(toolNames.has(expectedTool), `expected MCP tool ${expectedTool}`);
+      }
+      assert.ok(tools.length >= 98, `expected >= 98 MCP tools, got ${tools.length}`);
 
       const diagMcp = await client.callTool({ name: 'ops_list_stale_listings', arguments: { accountId: account.id } });
       assert.ok(!diagMcp.isError);

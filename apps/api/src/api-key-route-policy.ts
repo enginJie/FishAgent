@@ -13,14 +13,19 @@ export type RouteAuthPolicy =
 export function resolveRouteAuthPolicy(method: string, path: string): RouteAuthPolicy {
   const upperMethod = method.toUpperCase();
 
-  // Security-sensitive admin/auth/login/credential management endpoints are strictly session-only.
+  // Non-secret per-account auto-reply agent configuration is accessible with messages scopes.
+  if (path === '/api/v1/settings/agent' && upperMethod === 'GET') return { mode: 'scope', scope: 'messages:read' };
+  if (path === '/api/v1/settings/agent' && upperMethod === 'PATCH') return { mode: 'scope', scope: 'messages:write' };
+
+  // Security-sensitive admin/auth/login/credential/model-provider management endpoints are strictly session-only.
   if (
     path.startsWith('/api/v1/auth/')
     || path.startsWith('/api/v1/verification-')
     || path.startsWith('/api/v1/settings/')
     || path.startsWith('/api/v1/credentials')
     || path === '/api/v1/accounts/password-login'
-    || /^\/api\/v1\/accounts\/[^/]+\/(credential|login-sessions|scopes)/.test(path)
+    || path.startsWith('/api/v1/accounts/password-login/')
+    || /^\/api\/v1\/accounts\/[^/]+\/(?:credential|login-sessions|scopes|password-login)(?:\/|$)/.test(path)
     || /^\/api\/v1\/accounts\/password-login-sessions\//.test(path)
   ) {
     return { mode: 'session_only' };
@@ -35,11 +40,13 @@ export function resolveRouteAuthPolicy(method: string, path: string): RouteAuthP
   if (path === '/api/v1/notifications/inbox/poll' && upperMethod === 'POST') return { mode: 'scope', scope: 'notifications:read' };
   if (path === '/api/v1/notifications/inbox/ack' && upperMethod === 'POST') return { mode: 'scope', scope: 'notifications:write' };
 
-  // Accounts (read-only via API key + market scan policy)
+  // Accounts (read + non-secret policy/connection verification/risk ack via API key)
   if (path === '/api/v1/accounts' && upperMethod === 'GET') return { mode: 'scope', scope: 'accounts:read' };
   if (path === '/api/v1/accounts/risk-notifications' && upperMethod === 'GET') return { mode: 'scope', scope: 'accounts:read' };
+  if (/^\/api\/v1\/accounts\/risk-notifications\/[^/]+\/read$/.test(path) && upperMethod === 'POST') return { mode: 'scope', scope: 'notifications:write' };
   if (/^\/api\/v1\/accounts\/[^/]+\/market-policy$/.test(path) && upperMethod === 'GET') return { mode: 'scope', scope: 'market:read' };
   if (/^\/api\/v1\/accounts\/[^/]+\/market-policy$/.test(path) && upperMethod === 'PATCH') return { mode: 'scope', scope: 'market:write' };
+  if (/^\/api\/v1\/accounts\/[^/]+\/connection\/verify$/.test(path) && upperMethod === 'POST') return { mode: 'scope', scope: 'ops:write' };
   if (/^\/api\/v1\/accounts\/[^/]+(?:\/connection)?$/.test(path) && upperMethod === 'GET') return { mode: 'scope', scope: 'accounts:read' };
 
   // Analytics & observability
@@ -52,10 +59,13 @@ export function resolveRouteAuthPolicy(method: string, path: string): RouteAuthP
   if (path === '/api/v1/products' && upperMethod === 'GET') return { mode: 'scope', scope: 'products:read' };
   if (path === '/api/v1/products' && upperMethod === 'POST') return { mode: 'scope', scope: 'products:write' };
   if (path === '/api/v1/products/sync' && upperMethod === 'POST') return { mode: 'scope', scope: 'products:write' };
-  if (path.startsWith('/api/v1/products/publish') && upperMethod === 'POST') return { mode: 'scope', scope: 'products:write' };
+  if ((path === '/api/v1/products/publish' || path === '/api/v1/products/publish/preview' || path === '/api/v1/products/publish/optimize-description') && upperMethod === 'POST') return { mode: 'scope', scope: 'products:write' };
   if (path === '/api/v1/products/automation/batch' && upperMethod === 'POST') return { mode: 'scope', scope: 'products:write' };
-  if (/^\/api\/v1\/products\/[^/]+(?:\/(?:detail|automation|pricing-policy|cost-profile))?$/.test(path) && (upperMethod === 'GET' || upperMethod === 'HEAD')) return { mode: 'scope', scope: 'products:read' };
-  if (/^\/api\/v1\/products\/[^/]+(?:\/(?:detail|detail\/refresh|automation|pricing-policy|cost-profile|knowledge-base\/(?:generate|redact)))?$/.test(path) && (upperMethod === 'POST' || upperMethod === 'PATCH' || upperMethod === 'PUT')) return { mode: 'scope', scope: 'products:write' };
+  if (/^\/api\/v1\/products\/[^/]+\/(?:detail|xianyu-detail)\/refresh$/.test(path) && (upperMethod === 'GET' || upperMethod === 'POST')) return { mode: 'scope', scope: 'products:write' };
+  if (/^\/api\/v1\/products\/[^/]+\/detail\/assets\/[^/]+$/.test(path) && (upperMethod === 'GET' || upperMethod === 'HEAD')) return { mode: 'scope', scope: 'products:read' };
+  if (/^\/api\/v1\/products\/[^/]+(?:\/(?:detail|xianyu-detail|automation|pricing-policy|cost-profile))?$/.test(path) && (upperMethod === 'GET' || upperMethod === 'HEAD')) return { mode: 'scope', scope: 'products:read' };
+  if (/^\/api\/v1\/products\/[^/]+$/.test(path) && upperMethod === 'DELETE') return { mode: 'scope', scope: 'products:write' };
+  if (/^\/api\/v1\/products\/[^/]+(?:\/(?:detail|detail\/refresh|xianyu-detail|xianyu-detail\/refresh|automation|pricing-policy|cost-profile|knowledge-base\/(?:generate-from-conversations|optimize)))?$/.test(path) && (upperMethod === 'POST' || upperMethod === 'PATCH' || upperMethod === 'PUT')) return { mode: 'scope', scope: 'products:write' };
 
   // Orders
   if (path === '/api/v1/orders' && upperMethod === 'GET') return { mode: 'scope', scope: 'orders:read' };
@@ -66,7 +76,8 @@ export function resolveRouteAuthPolicy(method: string, path: string): RouteAuthP
   // Coupons
   if (path === '/api/v1/coupons/batches' && upperMethod === 'GET') return { mode: 'scope', scope: 'coupons:read' };
   if (path === '/api/v1/coupons/batches' && upperMethod === 'POST') return { mode: 'scope', scope: 'coupons:write' };
-  if (/^\/api\/v1\/coupons\/batches\/[^/]+(?:\/(?:content|stock-alert|cost))?$/.test(path) && (upperMethod === 'GET' || upperMethod === 'HEAD')) return { mode: 'scope', scope: 'coupons:read' };
+  if (/^\/api\/v1\/coupons\/batches\/[^/]+\/assets\/[^/]+$/.test(path) && (upperMethod === 'GET' || upperMethod === 'HEAD')) return { mode: 'scope', scope: 'coupons:read' };
+  if (/^\/api\/v1\/coupons\/batches\/[^/]+(?:\/(?:stock-alert|cost))?$/.test(path) && (upperMethod === 'GET' || upperMethod === 'HEAD')) return { mode: 'scope', scope: 'coupons:read' };
   if (/^\/api\/v1\/coupons\/batches\/[^/]+(?:\/(?:items\/import|bind|unbind|void|stock-alert|cost))?$/.test(path) && (upperMethod === 'POST' || upperMethod === 'PATCH' || upperMethod === 'PUT' || upperMethod === 'DELETE')) return { mode: 'scope', scope: 'coupons:write' };
 
   // Conversations & Messages

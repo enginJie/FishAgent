@@ -905,6 +905,26 @@ export class MemoryStore implements Store {
     product.updatedAt = new Date().toISOString();
     return this.productDetail(product);
   }
+  async deleteLocalProductDraft(input: { adminId: string; productId: string }): Promise<ProductRecord | undefined> {
+    const product = this.products.get(input.productId);
+    if (!product) return undefined;
+    if (!(await this.hasAccountScope(input.adminId, product.accountId))) throw new Error('ACCOUNT_SCOPE_FORBIDDEN');
+    if (product.status !== 'draft' || Boolean(product.externalProductRef?.trim()) || product.source === 'xianyu') {
+      throw new Error('PRODUCT_DELETE_NOT_ALLOWED');
+    }
+    const hasLinkedOrders = [...this.orders.values()].some((order) => order.productId === product.id);
+    if (hasLinkedOrders) throw new Error('PRODUCT_HAS_ORDERS');
+    const snapshot = this.productDetail(product);
+    for (const [bindingId, binding] of this.couponBindings.entries()) {
+      if (binding.productId === product.id) this.couponBindings.delete(bindingId);
+    }
+    this.productAutomations.delete(product.id);
+    for (const run of this.autoReplyRuns.values()) {
+      if (run.productId === product.id) run.productId = undefined;
+    }
+    this.products.delete(product.id);
+    return snapshot;
+  }
   async listCouponBatches(adminId: string, query: CouponBatchListQuery): Promise<CouponBatchListResult> {
     const scopedAccounts = new Set((await this.listScopes(adminId)).map((scope) => scope.accountId));
     const normalizedKeyword = query.keyword?.trim().toLowerCase();

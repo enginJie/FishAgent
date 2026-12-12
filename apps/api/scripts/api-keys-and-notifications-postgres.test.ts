@@ -98,3 +98,72 @@ test('PostgreSQL migrations 078/079: API keys, notifications SKIP LOCKED, inbox 
     await store.close();
   }
 });
+
+test('PostgreSQL safe local product draft deletion cleans RESTRICT FKs and rejects published/order-linked items', { skip: !DATABASE_URL }, async () => {
+  const store = new PostgresStore(DATABASE_URL!);
+  try {
+    const email = `pg-draft-del-${Date.now()}@example.com`;
+    const admin = await store.createAdmin({ email, passwordHash: await hashPassword('Password123!'), displayName: 'PG草稿测试' });
+    const account = await store.createAccount({ adminId: admin.id, platform: 'xianyu', sellerRef: `pg_draft_${Date.now()}`, displayName: 'PG草稿店' });
+
+    // 1. Local draft with RESTRICT children (coupon binding + automation config) + CASCADE children (pricing + cost)
+    const draft = await store.createProduct({ adminId: admin.id, accountId: account.id, title: 'PG待删草稿', priceMinor: 3900, status: 'draft' });
+    const batch = await store.createCouponBatch({ adminId: admin.id, accountId: account.id, label: 'PG卡券', purpose: 'data' });
+    await store.bindCouponBatch({ adminId: admin.id, batchId: batch.id, productId: draft.id });
+    await store.updateProductAutomation({
+      adminId: admin.id,
+      productId: draft.id,
+      expectedConfigVersion: 1,
+      config: {
+        paidAutoDelivery: { enabled: false, couponBatchIds: [], autoConfirm: true, maxAttempts: 3, retryBackoffSeconds: 30 },
+        unpaidAutoReprice: { enabled: false, mode: 'fixed', targetPriceMinor: 0, maxAttempts: 3, retryBackoffSeconds: 30 },
+        reviewGift: { enabled: false, couponBatchIds: [], maxAttempts: 3, retryBackoffSeconds: 30 },
+        reviewReminder: { enabled: true, firstDelayMinutes: 60, repeatIntervalMinutes: 60, maxReminders: 1, message: '好评' },
+      },
+      configDigest: 'digest-pg-test',
+    });
+    await store.pool.query(
+      'insert into ops.product_pricing_policies (product_id, admin_id, account_id, goods_kind) values ($1,$2,$3,$4)',
+      [draft.id, admin.id, account.id, 'physical'],
+    );
+    await store.pool.query(
+      'insert into ops.product_cost_profiles (product_id, admin_id, account_id, purchase_cost_minor) values ($1,$2,$3,$4)',
+      [draft.id, admin.id, account.id, 2500],
+    );
+
+    const deleted = await store.deleteLocalProductDraft({ adminId: admin.id, productId: draft.id });
+    assert.equal(deleted?.id, draft.id);
+    assert.equal(await store.getProduct(admin.id, draft.id), undefined);
+
+    // 2. Published product rejected
+    const published = await store.createProduct({ adminId: admin.id, accountId: account.id, externalProductRef: `ext_${Date.now()}`, title: 'PG已上架', priceMinor: 5000, status: 'published' });
+    await assert.rejects(() => store.deleteLocalProductDraft({ adminId: admin.id, productId: published.id }), /PRODUCT_DELETE_NOT_ALLOWED/);
+
+    // 3. Draft linked to an order rejected
+    const linkedDraft = await store.createProduct({ adminId: admin.id, accountId: account.id, title: 'PG带单草稿', priceMinor: 4000, status: 'draft' });
+    await store.createOrder({
+      adminId: admin.id,
+      order: {
+        orderNo: `PG-ORD-${Date.now()}`,
+        accountId: account.id,
+        buyerId: 'buyer_pg_1',
+        buyerName: 'PG测试买家',
+        itemId: 'local_pg_item',
+        itemTitle: 'PG带单草稿',
+        productId: linkedDraft.id,
+        amountMinor: 4000,
+        paymentStatus: 'paid',
+        orderStatus: 'open',
+        deliveryStatus: 'pending',
+        afterSalesStatus: 'none',
+        deliveryType: 'manual',
+      },
+    });
+    await assert.rejects(() => store.deleteLocalProductDraft({ adminId: admin.id, productId: linkedDraft.id }), /PRODUCT_HAS_ORDERS/);
+
+    // Clean up test account completely
+    assert.ok(await store.deleteAccount(admin.id, account.id));
+  } finally {
+    await store.close();
+  }
+});

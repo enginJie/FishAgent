@@ -13,7 +13,7 @@ export async function runFishAgentMcpStdio(env: NodeJS.ProcessEnv = process.env)
 
   const server = new McpServer({
     name: 'fishagent-mcp',
-    version: '0.2.0',
+    version: '0.3.0',
   });
   const backend = createHttpProxyMcpBackend({ apiBaseUrl, apiKey });
   registerFishAgentMcpTools(server, backend);
