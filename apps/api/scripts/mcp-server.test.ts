@@ -264,7 +264,7 @@ test('MCP stdio proxy connects to live HTTP API using FISHAGENT_API_URL + FISHAG
   }
 });
 
-test('MCP Streamable HTTP & stdio cover all 8 domains (98 tools) with confirmation gates, SSRF guard, and account isolation', async () => {
+test('MCP Streamable HTTP & stdio cover all 8 domains (103 tools) with confirmation gates, SSRF guard, and account isolation', async () => {
   const { runtime, baseUrl, adminId, cookie, csrf, acc1, acc2 } = await startTestApp();
   try {
     // Full-scope key restricted strictly to acc1
@@ -386,12 +386,16 @@ test('MCP Streamable HTTP & stdio cover all 8 domains (98 tools) with confirmati
 
     try {
       const listed = await client.listTools();
-      assert.equal(listed.tools.length, 98, `expected 98 MCP tools, got ${listed.tools.length}`);
+      assert.equal(listed.tools.length, 103, `expected 103 MCP tools, got ${listed.tools.length}`);
 
       // Confirmation gate spot-checks across all 8 domains
       const gateCases: Array<{ name: string; args: Record<string, unknown> }> = [
         { name: 'shop_create_product_draft', args: { accountId: acc1.id, title: '未确认草稿', confirmed: false } },
         { name: 'shop_delete_product_draft', args: { productId: publishedProd.id, confirmed: false } },
+        { name: 'shop_downshelf_product', args: { productId: publishedProd.id, confirmed: false } },
+        { name: 'shop_edit_remote_product', args: { productId: publishedProd.id, priceYuan: 99, confirmed: false } },
+        { name: 'shop_reshelf_product', args: { productId: publishedProd.id, confirmed: false } },
+        { name: 'shop_delete_remote_product', args: { productId: publishedProd.id, confirmed: false } },
         { name: 'shop_sync_products', args: { accountId: acc1.id, confirmed: false } },
         { name: 'shop_publish_product', args: { accountId: acc1.id, title: 'x', description: 'y', priceYuan: 10, postageMode: 'free', images: [{ dataBase64: 'AQID' }], confirmed: false } },
         { name: 'shop_create_coupon_batch', args: { accountId: acc1.id, purpose: 'data', label: '测试', confirmed: false } },
@@ -792,7 +796,7 @@ test('MCP Streamable HTTP & stdio cover all 8 domains (98 tools) with confirmati
     await stdioClient.connect(stdioTransport);
     try {
       const stdioListed = await stdioClient.listTools();
-      assert.equal(stdioListed.tools.length, 98);
+      assert.equal(stdioListed.tools.length, 103);
 
       const d = parseToolText(await stdioClient.callTool({
         name: 'shop_create_product_draft',

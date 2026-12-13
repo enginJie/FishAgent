@@ -352,6 +352,82 @@ export function createDirectMcpBackend(runtime: AppRuntime, authContext: AuthCon
       return { deleted: true, product: toProductView(deleted) };
     },
 
+    async getProductRemoteEditDetail(input) {
+      const existing = await runtime.products.get(adminId, input.productId);
+      assertApiKeyAccountAllowed(authContext, existing.accountId);
+      const result = await runtime.productRemoteLifecycle.getRemoteEditDetail({
+        adminId,
+        productId: input.productId,
+        requestId,
+        traceId,
+      });
+      return { itemId: result.itemId, product: toProductView(result.product), remoteDetail: result.remoteDetail };
+    },
+
+    async downshelfProduct(input) {
+      const existing = await runtime.products.get(adminId, input.productId);
+      assertApiKeyAccountAllowed(authContext, existing.accountId);
+      const result = await runtime.productRemoteLifecycle.downshelf({
+        adminId,
+        productId: input.productId,
+        reason: input.reason,
+        requestId,
+        traceId,
+      });
+      return { ...result, product: toProductView(result.product) };
+    },
+
+    async editRemoteProduct(input) {
+      const existing = await runtime.products.get(adminId, input.productId);
+      assertApiKeyAccountAllowed(authContext, existing.accountId);
+      const result = await runtime.productRemoteLifecycle.remoteEdit({
+        adminId,
+        productId: input.productId,
+        title: input.title,
+        description: input.description,
+        priceMinor: input.priceYuan !== undefined ? Math.round(input.priceYuan * 100) : undefined,
+        originalPriceMinor: input.originalPriceYuan !== undefined ? Math.round(input.originalPriceYuan * 100) : undefined,
+        postageMode: input.postageMode,
+        postageMinor: input.postageYuan !== undefined ? Math.round(input.postageYuan * 100) : undefined,
+        allowBelowHardFloor: input.allowBelowHardFloor,
+        requestId,
+        traceId,
+      });
+      return { ...result, product: toProductView(result.product) };
+    },
+
+    async reshelfProduct(input) {
+      const existing = await runtime.products.get(adminId, input.productId);
+      assertApiKeyAccountAllowed(authContext, existing.accountId);
+      const result = await runtime.productRemoteLifecycle.reshelf({
+        adminId,
+        productId: input.productId,
+        title: input.title,
+        description: input.description,
+        priceMinor: input.priceYuan !== undefined ? Math.round(input.priceYuan * 100) : undefined,
+        originalPriceMinor: input.originalPriceYuan !== undefined ? Math.round(input.originalPriceYuan * 100) : undefined,
+        postageMode: input.postageMode,
+        postageMinor: input.postageYuan !== undefined ? Math.round(input.postageYuan * 100) : undefined,
+        allowBelowHardFloor: input.allowBelowHardFloor,
+        requestId,
+        traceId,
+      });
+      return { ...result, product: toProductView(result.product) };
+    },
+
+    async deleteRemoteProduct(input) {
+      const existing = await runtime.products.get(adminId, input.productId);
+      assertApiKeyAccountAllowed(authContext, existing.accountId);
+      const result = await runtime.productRemoteLifecycle.remoteDelete({
+        adminId,
+        productId: input.productId,
+        reason: input.reason,
+        requestId,
+        traceId,
+      });
+      return { ...result, product: toProductView(result.product) };
+    },
+
     async optimizeProductDescription(input) {
       assertApiKeyAccountAllowed(authContext, input.accountId);
       return runtime.productPublisher.optimizeDescription({

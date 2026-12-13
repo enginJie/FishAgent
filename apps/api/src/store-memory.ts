@@ -906,6 +906,7 @@ export class MemoryStore implements Store {
     if (input.patch.defaultReplyTemplate !== undefined) product.defaultReplyTemplate = input.patch.defaultReplyTemplate ?? undefined;
     if (input.patch.knowledgeBase !== undefined) product.knowledgeBase = input.patch.knowledgeBase ?? undefined;
     if (input.patch.priceMinor !== undefined) product.priceMinor = input.patch.priceMinor ?? undefined;
+    if (input.patch.status !== undefined) product.status = input.patch.status;
     product.configVersion += 1;
     product.updatedAt = new Date().toISOString();
     return this.productDetail(product);

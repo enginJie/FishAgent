@@ -63,9 +63,9 @@ export function resolveRouteAuthPolicy(method: string, path: string): RouteAuthP
   if (path === '/api/v1/products/automation/batch' && upperMethod === 'POST') return { mode: 'scope', scope: 'products:write' };
   if (/^\/api\/v1\/products\/[^/]+\/(?:detail|xianyu-detail)\/refresh$/.test(path) && (upperMethod === 'GET' || upperMethod === 'POST')) return { mode: 'scope', scope: 'products:write' };
   if (/^\/api\/v1\/products\/[^/]+\/detail\/assets\/[^/]+$/.test(path) && (upperMethod === 'GET' || upperMethod === 'HEAD')) return { mode: 'scope', scope: 'products:read' };
-  if (/^\/api\/v1\/products\/[^/]+(?:\/(?:detail|xianyu-detail|automation|pricing-policy|cost-profile))?$/.test(path) && (upperMethod === 'GET' || upperMethod === 'HEAD')) return { mode: 'scope', scope: 'products:read' };
+  if (/^\/api\/v1\/products\/[^/]+(?:\/(?:detail|xianyu-detail|remote-edit-detail|automation|pricing-policy|cost-profile))?$/.test(path) && (upperMethod === 'GET' || upperMethod === 'HEAD')) return { mode: 'scope', scope: 'products:read' };
   if (/^\/api\/v1\/products\/[^/]+$/.test(path) && upperMethod === 'DELETE') return { mode: 'scope', scope: 'products:write' };
-  if (/^\/api\/v1\/products\/[^/]+(?:\/(?:detail|detail\/refresh|xianyu-detail|xianyu-detail\/refresh|automation|pricing-policy|cost-profile|knowledge-base\/(?:generate-from-conversations|optimize)))?$/.test(path) && (upperMethod === 'POST' || upperMethod === 'PATCH' || upperMethod === 'PUT')) return { mode: 'scope', scope: 'products:write' };
+  if (/^\/api\/v1\/products\/[^/]+(?:\/(?:detail|detail\/refresh|xianyu-detail|xianyu-detail\/refresh|downshelf|remote-edit|reshelf|remote-delete|automation|pricing-policy|cost-profile|knowledge-base\/(?:generate-from-conversations|optimize)))?$/.test(path) && (upperMethod === 'POST' || upperMethod === 'PATCH' || upperMethod === 'PUT')) return { mode: 'scope', scope: 'products:write' };
 
   // Orders
   if (path === '/api/v1/orders' && upperMethod === 'GET') return { mode: 'scope', scope: 'orders:read' };

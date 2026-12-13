@@ -109,6 +109,29 @@ export interface FishAgentMcpBackend {
     knowledgeBase?: string | null;
   }): Promise<unknown>;
   deleteProductDraft(input: { productId: string }): Promise<unknown>;
+  getProductRemoteEditDetail(input: { productId: string }): Promise<unknown>;
+  downshelfProduct(input: { productId: string; reason?: string }): Promise<unknown>;
+  editRemoteProduct(input: {
+    productId: string;
+    title?: string;
+    description?: string;
+    priceYuan?: number;
+    originalPriceYuan?: number;
+    postageMode?: 'free' | 'fixed' | 'buyer_pays_on_delivery';
+    postageYuan?: number;
+    allowBelowHardFloor?: boolean;
+  }): Promise<unknown>;
+  reshelfProduct(input: {
+    productId: string;
+    title?: string;
+    description?: string;
+    priceYuan?: number;
+    originalPriceYuan?: number;
+    postageMode?: 'free' | 'fixed' | 'buyer_pays_on_delivery';
+    postageYuan?: number;
+    allowBelowHardFloor?: boolean;
+  }): Promise<unknown>;
+  deleteRemoteProduct(input: { productId: string; reason?: string }): Promise<unknown>;
   optimizeProductDescription(input: { accountId: string; title: string; description: string }): Promise<unknown>;
   previewProductPublish(input: {
     accountId: string;

@@ -76,6 +76,10 @@ export interface ProductsController {
   createDraft: (input: ProductDraftInput) => Promise<ProductVM | null>;
   updateDraft: (productId: string, patch: ProductDraftPatch, configVersion: number) => Promise<ProductVM | null>;
   deleteDraft: (productId: string) => Promise<boolean>;
+  downshelfProduct: (productId: string) => Promise<ProductVM | null>;
+  editRemoteProduct: (productId: string, patch: { title?: string; description?: string; priceMinor?: number }) => Promise<ProductVM | null>;
+  reshelfProduct: (productId: string) => Promise<ProductVM | null>;
+  deleteRemoteProduct: (productId: string) => Promise<ProductVM | null>;
   updateKnowledgeBase: (product: ProductVM, knowledgeBase: string) => Promise<ProductVM | null>;
   generateKnowledgeBaseFromConversations: (product: ProductVM) => Promise<import('./api').ProductKnowledgeBaseActionVM | null>;
   optimizeKnowledgeBase: (product: ProductVM) => Promise<import('./api').ProductKnowledgeBaseActionVM | null>;
@@ -246,6 +250,66 @@ export function useProductsController(options: { api?: ProductsApi; initialFilte
     }
   }, [closeProduct, productsApi, reload]);
 
+  const downshelfProduct = useCallback(async (productId: string) => {
+    if (!productsApi.downshelfRemote) return null;
+    setMutation({ phase: 'saving', error: null });
+    try {
+      const result = await productsApi.downshelfRemote(productId);
+      setMutation({ phase: 'success', error: null });
+      setDetail({ phase: 'success', productId, data: result.product, error: null });
+      await reload();
+      return result.product;
+    } catch (error) {
+      setMutation({ phase: 'error', error: toProductsMutationError(error) });
+      return null;
+    }
+  }, [productsApi, reload]);
+
+  const editRemoteProduct = useCallback(async (productId: string, patch: { title?: string; description?: string; priceMinor?: number }) => {
+    if (!productsApi.editRemote) return null;
+    setMutation({ phase: 'saving', error: null });
+    try {
+      const result = await productsApi.editRemote(productId, patch);
+      setMutation({ phase: 'success', error: null });
+      setDetail({ phase: 'success', productId, data: result.product, error: null });
+      await reload();
+      return result.product;
+    } catch (error) {
+      setMutation({ phase: 'error', error: toProductsMutationError(error) });
+      return null;
+    }
+  }, [productsApi, reload]);
+
+  const reshelfProduct = useCallback(async (productId: string) => {
+    if (!productsApi.reshelfRemote) return null;
+    setMutation({ phase: 'saving', error: null });
+    try {
+      const result = await productsApi.reshelfRemote(productId);
+      setMutation({ phase: 'success', error: null });
+      setDetail({ phase: 'success', productId, data: result.product, error: null });
+      await reload();
+      return result.product;
+    } catch (error) {
+      setMutation({ phase: 'error', error: toProductsMutationError(error) });
+      return null;
+    }
+  }, [productsApi, reload]);
+
+  const deleteRemoteProduct = useCallback(async (productId: string) => {
+    if (!productsApi.deleteRemote) return null;
+    setMutation({ phase: 'saving', error: null });
+    try {
+      const result = await productsApi.deleteRemote(productId);
+      setMutation({ phase: 'success', error: null });
+      setDetail({ phase: 'success', productId, data: result.product, error: null });
+      await reload();
+      return result.product;
+    } catch (error) {
+      setMutation({ phase: 'error', error: toProductsMutationError(error) });
+      return null;
+    }
+  }, [productsApi, reload]);
+
   const updateKnowledgeBase = useCallback(async (product: NonNullable<ProductDetailState['data']>, knowledgeBase: string) => {
     setMutation({ phase: 'saving', error: null });
     try {
@@ -315,5 +379,5 @@ export function useProductsController(options: { api?: ProductsApi; initialFilte
   }, [productsApi, reload]);
   const clearMutation = useCallback(() => setMutation({ phase: 'idle', error: null }), []);
 
-  return { filters, setFilters, setKeyword, reload, openProduct, closeProduct, openXianyuDetail, syncXianyuDetail, closeXianyuDetail, createDraft, updateDraft, deleteDraft, updateKnowledgeBase, generateKnowledgeBaseFromConversations, optimizeKnowledgeBase, publishProduct, previewProduct, optimizeDescription, syncFromXianyu, syncError, clearMutation, state, detail, xianyuDetail, mutation };
+  return { filters, setFilters, setKeyword, reload, openProduct, closeProduct, openXianyuDetail, syncXianyuDetail, closeXianyuDetail, createDraft, updateDraft, deleteDraft, downshelfProduct, editRemoteProduct, reshelfProduct, deleteRemoteProduct, updateKnowledgeBase, generateKnowledgeBaseFromConversations, optimizeKnowledgeBase, publishProduct, previewProduct, optimizeDescription, syncFromXianyu, syncError, clearMutation, state, detail, xianyuDetail, mutation };
 }

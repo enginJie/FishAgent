@@ -1059,6 +1059,49 @@ export class MarketService {
   ): Promise<RunRuleSummary> {
     const ranAt = now.toISOString();
     const failures = rule.consecutiveFailures + 1;
+    const isSessionExpired = /SESSION_EXPIRED|ACCOUNT_EXPIRED|LOGIN_REQUIRED|COOKIE_EXPIRED|UNAUTHENTICATED|FAIL_SYS_SESSION_EXPIRED/i.test(
+      `${errorCode} ${errorMessage ?? ''}`,
+    );
+    if (isSessionExpired) {
+      const pauseReason = `账号登录态失效（${errorCode}），已自动暂停巡检规则保护主号`;
+      await this.repository.pauseRulesForAccount(accountId, pauseReason);
+      await this.repository.recordRuleRunResult(rule.id, {
+        status: 'risk_cooldown',
+        error: `${errorCode}${errorMessage ? `: ${errorMessage}` : ''}`,
+        nextRunAt: computeNextMarketRunAt({ pollIntervalSeconds: Math.max(rule.pollIntervalSeconds, 3600), nightSlowdownEnabled: true, now }),
+        consecutiveFailures: failures,
+        ranAt,
+      });
+      const account = await this.store.getAccount(rule.adminId, accountId);
+      const label = account?.displayName ?? account?.sellerRef ?? accountId;
+      const hourBucket = now.toISOString().slice(0, 13);
+      await this.notifications.publishEvent({
+        adminId: rule.adminId,
+        accountId,
+        eventType: 'account.risk',
+        severity: 'critical',
+        dedupeKey: `market:session-expired:${accountId}:${hourBucket}`,
+        title: `【选品巡检已自动暂停】${label} 登录态失效`,
+        bodyMarkdown: `巡检账号返回登录态失效（${errorCode}${errorMessage ? `: ${errorMessage}` : ''}），系统已自动暂停该账号名下全部盯盘规则以避免无效重试，请前往账号管理重新扫码登录后手动重新启用规则。`,
+        payload: {
+          accountId,
+          pausedRules: true,
+          errorCode,
+          ...(this.options.publicWebUrl ? { url: `${this.options.publicWebUrl}/accounts` } : {}),
+        },
+      }).catch(() => undefined);
+      return {
+        ruleId: rule.id,
+        status: 'risk_cooldown',
+        scannedCount: 0,
+        snapshotsWritten: 0,
+        detailsFetched: 0,
+        dealsCreated: 0,
+        notifiedCount: 0,
+        error: errorCode,
+        nextRunAt: computeNextMarketRunAt({ pollIntervalSeconds: Math.max(rule.pollIntervalSeconds, 3600), nightSlowdownEnabled: true, now }),
+      };
+    }
     if (riskTriggered) {
       const cooldown = await this.applyRiskCooldown(rule.adminId, accountId, failures, `${errorCode}: ${errorMessage ?? '风控触发'}`);
       await this.repository.recordRuleRunResult(rule.id, {

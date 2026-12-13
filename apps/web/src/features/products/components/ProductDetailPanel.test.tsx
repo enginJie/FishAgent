@@ -61,4 +61,33 @@ describe('ProductDetailPanel', () => {
     expect(html).toContain('data-testid="product-detail-error"');
     expect(html).toContain('该商品草稿已关联订单记录，无法删除');
   });
+
+  it('renders remote downshelf/edit triggers for published Xianyu items and reshelf/delete for archived items', () => {
+    const publishedHtml = renderToStaticMarkup(createElement(ProductDetailPanel, {
+      state: makeState({ ...baseProduct, status: 'published', source: 'xianyu', externalProductRef: '1105121955103' }),
+      onClose: vi.fn(),
+      onRetry: vi.fn(),
+      onDownshelf: vi.fn(),
+      onRemoteEdit: vi.fn(),
+      onReshelf: vi.fn(),
+      onRemoteDelete: vi.fn(),
+    }));
+    expect(publishedHtml).toContain('data-testid="product-downshelf-trigger"');
+    expect(publishedHtml).toContain('data-testid="product-remote-edit-trigger"');
+    expect(publishedHtml).toContain('data-testid="product-remote-delete-trigger"');
+    expect(publishedHtml).not.toContain('product-reshelf-trigger');
+
+    const archivedHtml = renderToStaticMarkup(createElement(ProductDetailPanel, {
+      state: makeState({ ...baseProduct, status: 'archived', source: 'xianyu', externalProductRef: '1105121955103' }),
+      onClose: vi.fn(),
+      onRetry: vi.fn(),
+      onDownshelf: vi.fn(),
+      onRemoteEdit: vi.fn(),
+      onReshelf: vi.fn(),
+      onRemoteDelete: vi.fn(),
+    }));
+    expect(archivedHtml).toContain('data-testid="product-reshelf-trigger"');
+    expect(archivedHtml).toContain('data-testid="product-remote-delete-trigger"');
+    expect(archivedHtml).not.toContain('product-downshelf-trigger');
+  });
 });

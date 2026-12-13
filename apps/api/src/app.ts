@@ -110,6 +110,7 @@ import { PostgresOpsGrowthRepository } from './ops-growth-postgres.js';
 import { ListingGrowthService } from './ops-growth-service.js';
 import { ListingGrowthWorker } from './ops-growth-worker.js';
 import { XianyuListingOpsAdapter, type XianyuListingOpsPort } from './xianyu-listing-ops.js';
+import { ProductRemoteLifecycleService } from './product-remote-lifecycle.js';
 import type { ListingActionJobStatus, ListingActionKind } from './ops-growth-domain.js';
 
 export interface AppRuntime {
@@ -138,6 +139,7 @@ export interface AppRuntime {
   orderDelivery: OrderDeliveryService;
   products: ProductService;
   productPublisher: ProductPublishService;
+  productRemoteLifecycle: ProductRemoteLifecycleService;
   productKnowledgeBase: ProductKnowledgeBaseService;
   productAutomation: ProductAutomationService;
   productAutomationTrigger: ProductAutomationTrigger;
@@ -656,6 +658,7 @@ export function createApp(config: AppConfig = loadConfig(), options: CreateAppOp
   const marketSearchPort = options.marketSearchPort ?? new XianyuMarketSearchAdapter(xianyu);
   const opsGrowthRepository: OpsGrowthRepository = store instanceof PostgresStore ? new PostgresOpsGrowthRepository(store.pool) : new MemoryOpsGrowthRepository();
   const listingOpsPort: XianyuListingOpsPort = options.listingOpsPort ?? new XianyuListingOpsAdapter(xianyu);
+  const productRemoteLifecycle = new ProductRemoteLifecycleService(store, listingOpsPort, opsRiskPricing, productAudit);
   const opsGrowth = new ListingGrowthService(opsGrowthRepository, opsRiskPricing, store, listingOpsPort, notifications);
   const opsGrowthWorker = new ListingGrowthWorker(opsGrowth, {
     onError: (error) => console.error(JSON.stringify({ component: 'ops-growth-worker', event: 'poll_failed', error: error instanceof Error ? error.message : String(error) })),
@@ -795,7 +798,7 @@ export function createApp(config: AppConfig = loadConfig(), options: CreateAppOp
 
   const server = createServer((request, response) => { void handleRequest(runtime, request, response); });
   const runtime: AppRuntime = {
-    config, store, auth, invites, apiKeys, notifications, notificationDispatchWorker, market, marketMonitorWorker, opsRepository, opsRiskPricing, opsDigestRepository, opsDigest, opsDigestWorker, opsLedgerRepository, opsLedger, opsGrowthRepository, opsGrowth, opsGrowthWorker, accounts, coupons, orders, orderDelivery, products, productPublisher, productKnowledgeBase, productAutomation, productAutomationTrigger, productAutomationWorker, paymentEventWorker, productSync, credentials, apiKeyCredentials, openaiSettings, modelProviderRuntime, dashboard, messages, autoReply, autoReplyRepair, autoReplyAgentSettings, autoReplyActivity, redisRealtime, verificationRecoveryBridge, imOwnerServer, workspace, piSkills, workspaceCommands, workspaceRuntime, qrLogin, xianyu, xianyuItemDetail, objectStorage, xianyuIm,
+    config, store, auth, invites, apiKeys, notifications, notificationDispatchWorker, market, marketMonitorWorker, opsRepository, opsRiskPricing, opsDigestRepository, opsDigest, opsDigestWorker, opsLedgerRepository, opsLedger, opsGrowthRepository, opsGrowth, opsGrowthWorker, accounts, coupons, orders, orderDelivery, products, productPublisher, productRemoteLifecycle, productKnowledgeBase, productAutomation, productAutomationTrigger, productAutomationWorker, paymentEventWorker, productSync, credentials, apiKeyCredentials, openaiSettings, modelProviderRuntime, dashboard, messages, autoReply, autoReplyRepair, autoReplyAgentSettings, autoReplyActivity, redisRealtime, verificationRecoveryBridge, imOwnerServer, workspace, piSkills, workspaceCommands, workspaceRuntime, qrLogin, xianyu, xianyuItemDetail, objectStorage, xianyuIm,
     server, verification, verificationRealtime, verificationBrowser, passwordLogin, passwordRelogin,
     async listen() {
       await verification?.coordinator.start();
@@ -2906,6 +2909,65 @@ async function dispatch(runtime: AppRuntime, ctx: RequestContext, response: Serv
       const result = productKnowledgeBaseActionMatch[2] === 'optimize'
         ? await runtime.productKnowledgeBase.optimize(input)
         : await runtime.productKnowledgeBase.appendFromConversations(input);
+      return success(ctx, { ...result, product: toProductView(result.product) });
+    });
+  }
+  const productRemoteEditDetailMatch = ctx.path.match(/^\/api\/v1\/products\/([^/]+)\/remote-edit-detail$/);
+  if (productRemoteEditDetailMatch && ctx.method === 'GET') {
+    const productId = decodeURIComponent(productRemoteEditDetailMatch[1]);
+    const existingProduct = await store.getProduct(authContext.admin.id, productId);
+    if (existingProduct) assertApiKeyAccountAllowed(authContext, existingProduct.accountId);
+    const result = await runtime.productRemoteLifecycle.getRemoteEditDetail({
+      adminId: authContext.admin.id,
+      productId,
+      requestId: ctx.requestId,
+      traceId: ctx.traceId,
+    });
+    return { statusCode: 200, body: success(ctx, { itemId: result.itemId, product: toProductView(result.product), remoteDetail: result.remoteDetail }).body };
+  }
+  const productRemoteActionMatch = ctx.path.match(/^\/api\/v1\/products\/([^/]+)\/(downshelf|remote-edit|reshelf|remote-delete)$/);
+  if (productRemoteActionMatch && ctx.method === 'POST') {
+    const productId = decodeURIComponent(productRemoteActionMatch[1]);
+    const action = productRemoteActionMatch[2];
+    const existingProduct = await store.getProduct(authContext.admin.id, productId);
+    if (existingProduct) assertApiKeyAccountAllowed(authContext, existingProduct.accountId);
+    return mutation(runtime, ctx, authContext, existingProduct?.accountId, async () => {
+      if (action === 'downshelf') {
+        const result = await runtime.productRemoteLifecycle.downshelf({
+          adminId: authContext.admin.id,
+          productId,
+          reason: optionalString(ctx.body.reason),
+          requestId: ctx.requestId,
+          traceId: ctx.traceId,
+        });
+        return success(ctx, { ...result, product: toProductView(result.product) });
+      }
+      if (action === 'remote-delete') {
+        const result = await runtime.productRemoteLifecycle.remoteDelete({
+          adminId: authContext.admin.id,
+          productId,
+          reason: optionalString(ctx.body.reason),
+          requestId: ctx.requestId,
+          traceId: ctx.traceId,
+        });
+        return success(ctx, { ...result, product: toProductView(result.product) });
+      }
+      const editInput = {
+        adminId: authContext.admin.id,
+        productId,
+        title: ctx.body.title,
+        description: ctx.body.description,
+        priceMinor: ctx.body.priceMinor !== undefined ? ctx.body.priceMinor : (typeof ctx.body.priceYuan === 'number' ? Math.round(ctx.body.priceYuan * 100) : undefined),
+        originalPriceMinor: ctx.body.originalPriceMinor !== undefined ? ctx.body.originalPriceMinor : (typeof ctx.body.originalPriceYuan === 'number' ? Math.round(ctx.body.originalPriceYuan * 100) : undefined),
+        postageMode: ctx.body.postageMode,
+        postageMinor: ctx.body.postageMinor !== undefined ? ctx.body.postageMinor : (typeof ctx.body.postageYuan === 'number' ? Math.round(ctx.body.postageYuan * 100) : undefined),
+        allowBelowHardFloor: ctx.body.allowBelowHardFloor === true,
+        requestId: ctx.requestId,
+        traceId: ctx.traceId,
+      };
+      const result = action === 'reshelf'
+        ? await runtime.productRemoteLifecycle.reshelf(editInput)
+        : await runtime.productRemoteLifecycle.remoteEdit(editInput);
       return success(ctx, { ...result, product: toProductView(result.product) });
     });
   }
