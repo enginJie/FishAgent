@@ -24,6 +24,11 @@ export interface AppConfig {
   sessionAbsoluteMs: number;
   xianyuQrMode: 'real' | 'stub';
   xianyuPasswordLoginEnabled?: boolean;
+  xianyuSessionKeepaliveEnabled?: boolean;
+  xianyuSessionBrowserRenewEnabled?: boolean;
+  xianyuPassportKeepaliveIntervalMs?: number;
+  xianyuImTokenRotateMinIntervalMs?: number;
+  xianyuPreferIpv4?: boolean;
   xianyuVerificationBrowserMode: XianyuVerificationBrowserMode;
   xianyuVerificationSliderMode: XianyuSliderMode;
   xianyuVerificationSliderMaxRetries: number;
@@ -113,6 +118,11 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     sessionAbsoluteMs: Number(env.SESSION_ABSOLUTE_HOURS ?? 8) * 3_600_000,
     xianyuQrMode: env.XIANYU_QR_MODE === 'stub' ? 'stub' : 'real',
     xianyuPasswordLoginEnabled: asBoolean(env.XIANYU_PASSWORD_LOGIN_ENABLED, true),
+    xianyuSessionKeepaliveEnabled: asBoolean(env.XIANYU_SESSION_KEEPALIVE_ENABLED, true),
+    xianyuSessionBrowserRenewEnabled: asBoolean(env.XIANYU_SESSION_BROWSER_RENEW_ENABLED, true),
+    xianyuPassportKeepaliveIntervalMs: nonNegativeNumber(env.XIANYU_PASSPORT_KEEPALIVE_INTERVAL_MS, 3 * 60 * 60_000),
+    xianyuImTokenRotateMinIntervalMs: nonNegativeNumber(env.XIANYU_IM_TOKEN_ROTATE_MIN_INTERVAL_MS, 12 * 60 * 60_000),
+    xianyuPreferIpv4: asBoolean(env.XIANYU_PREFER_IPV4, true),
     xianyuVerificationBrowserMode: normalizeVerificationBrowserMode(env.XIANYU_VERIFICATION_BROWSER_MODE),
     xianyuVerificationSliderMode: normalizeVerificationSliderMode(env.XIANYU_VERIFICATION_SLIDER_MODE),
     xianyuVerificationSliderMaxRetries: positiveInteger(env.XIANYU_VERIFICATION_SLIDER_MAX_RETRIES, 3),
@@ -175,6 +185,12 @@ function firstDefined(...values: Array<string | undefined>): string | undefined 
 function positiveNumber(value: string | undefined, fallback: number): number {
   const parsed = Number(value);
   return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
+}
+
+function nonNegativeNumber(value: string | undefined, fallback: number): number {
+  if (value === undefined || !value.trim()) return fallback;
+  const parsed = Number(value);
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : fallback;
 }
 
 function positiveInteger(value: string | undefined, fallback: number): number {

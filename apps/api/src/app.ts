@@ -111,6 +111,11 @@ import { ListingGrowthService } from './ops-growth-service.js';
 import { ListingGrowthWorker } from './ops-growth-worker.js';
 import { XianyuListingOpsAdapter, type XianyuListingOpsPort } from './xianyu-listing-ops.js';
 import { ProductRemoteLifecycleService } from './product-remote-lifecycle.js';
+import {
+  DEFAULT_IM_TOKEN_ROTATE_MIN_INTERVAL_MS,
+  DEFAULT_PASSPORT_KEEPALIVE_INTERVAL_MS,
+  XianyuSessionKeepaliveService,
+} from './xianyu-session-keepalive.js';
 import type { ListingActionJobStatus, ListingActionKind } from './ops-growth-domain.js';
 
 export interface AppRuntime {
@@ -140,6 +145,7 @@ export interface AppRuntime {
   products: ProductService;
   productPublisher: ProductPublishService;
   productRemoteLifecycle: ProductRemoteLifecycleService;
+  sessionKeepalive: XianyuSessionKeepaliveService;
   productKnowledgeBase: ProductKnowledgeBaseService;
   productAutomation: ProductAutomationService;
   productAutomationTrigger: ProductAutomationTrigger;
@@ -605,8 +611,22 @@ export function createApp(config: AppConfig = loadConfig(), options: CreateAppOp
     config.credentialEncryptionKey || 'development-only-credential-key-change-me',
     { allowPrivate: config.marketProxyAllowPrivate },
   );
+  const sessionKeepalive = new XianyuSessionKeepaliveService({
+    enabled: config.xianyuSessionKeepaliveEnabled !== false,
+    browserRenewEnabled: config.xianyuSessionBrowserRenewEnabled !== false,
+    passportKeepaliveIntervalMs: config.xianyuPassportKeepaliveIntervalMs ?? DEFAULT_PASSPORT_KEEPALIVE_INTERVAL_MS,
+    resolveExpectedUserId: async (adminId, accountId) => {
+      const account = await store.getAccount(adminId, accountId);
+      return account?.platformUserId?.trim() || account?.sellerRef?.trim() || undefined;
+    },
+    resolveFetch: async (_adminId, accountId) => accountProxyRuntime.resolveFetch(accountId),
+    verificationBrowser,
+  });
   xianyu = new XianyuMtopClient({
     resolveFetch: async (_adminId, accountId) => accountProxyRuntime.resolveFetch(accountId),
+    sessionRenewer: config.xianyuSessionKeepaliveEnabled !== false
+      ? (input) => sessionKeepalive.attemptReactiveRenewal(input)
+      : undefined,
     loadCredential: async (adminId, accountId) => store.getCredential(adminId, accountId),
     saveCookie: async (adminId, accountId, cookieHeader, metadata, expected) => {
       if (!expected?.id) throw new ServiceError(409, 'XIANYU_VERIFICATION_CREDENTIAL_CHANGED', '凭证已变化，请重试');
@@ -719,7 +739,19 @@ export function createApp(config: AppConfig = loadConfig(), options: CreateAppOp
     if (!isTrustedPaidEvent(event)) return;
     await store.enqueuePaymentEvent({ adminId, accountId, eventRef: event.externalMessageRef, orderNo: extractTrustedOrderNo(event.raw), buyerRef: event.senderRef, itemRef: event.itemRef, conversationRef: event.externalConversationRef, receivedAt: trustedPaymentOccurredAt(event), observedAt: new Date().toISOString() });
     void paymentEventWorker.pollOnce().catch((error) => console.error(JSON.stringify({ component: 'payment-event-worker', event: 'wake_failed', accountId, error: error instanceof Error ? error.message : String(error) })));
-  }, async (adminId, accountId, source) => { await verificationRecoveryBridge?.publish({ adminId, accountId, source }); }, imOwnerClient, options.imClientFactory, tradeRoleResolver, config.autoReplyMaxMessageAgeSeconds * 1_000);
+  }, async (adminId, accountId, source) => { await verificationRecoveryBridge?.publish({ adminId, accountId, source }); }, imOwnerClient, options.imClientFactory, tradeRoleResolver, config.autoReplyMaxMessageAgeSeconds * 1_000, {
+    tokenRotateMinIntervalMs: config.xianyuImTokenRotateMinIntervalMs ?? DEFAULT_IM_TOKEN_ROTATE_MIN_INTERVAL_MS,
+    passportKeepaliveIntervalMs: config.xianyuPassportKeepaliveIntervalMs ?? DEFAULT_PASSPORT_KEEPALIVE_INTERVAL_MS,
+    passportKeepalive: config.xianyuSessionKeepaliveEnabled !== false
+      ? ({ adminId, account, cookieHeader, metadata }) => sessionKeepalive.proactivePassportKeepalive({
+        adminId,
+        accountId: account.id,
+        expectedUserId: account.platformUserId?.trim() || account.sellerRef?.trim() || undefined,
+        cookieHeader,
+        metadata,
+      })
+      : undefined,
+  });
   const marketInquirePort = options.marketInquirePort ?? new XianyuMarketInquireAdapter(store, xianyu, xianyuIm);
   market = new MarketService(marketRepository, store, marketSearchPort, marketDealEvaluator, notifications, products, undefined, {
     publicWebUrl: config.publicWebUrl,
@@ -798,7 +830,7 @@ export function createApp(config: AppConfig = loadConfig(), options: CreateAppOp
 
   const server = createServer((request, response) => { void handleRequest(runtime, request, response); });
   const runtime: AppRuntime = {
-    config, store, auth, invites, apiKeys, notifications, notificationDispatchWorker, market, marketMonitorWorker, opsRepository, opsRiskPricing, opsDigestRepository, opsDigest, opsDigestWorker, opsLedgerRepository, opsLedger, opsGrowthRepository, opsGrowth, opsGrowthWorker, accounts, coupons, orders, orderDelivery, products, productPublisher, productRemoteLifecycle, productKnowledgeBase, productAutomation, productAutomationTrigger, productAutomationWorker, paymentEventWorker, productSync, credentials, apiKeyCredentials, openaiSettings, modelProviderRuntime, dashboard, messages, autoReply, autoReplyRepair, autoReplyAgentSettings, autoReplyActivity, redisRealtime, verificationRecoveryBridge, imOwnerServer, workspace, piSkills, workspaceCommands, workspaceRuntime, qrLogin, xianyu, xianyuItemDetail, objectStorage, xianyuIm,
+    config, store, auth, invites, apiKeys, notifications, notificationDispatchWorker, market, marketMonitorWorker, opsRepository, opsRiskPricing, opsDigestRepository, opsDigest, opsDigestWorker, opsLedgerRepository, opsLedger, opsGrowthRepository, opsGrowth, opsGrowthWorker, accounts, coupons, orders, orderDelivery, products, productPublisher, productRemoteLifecycle, sessionKeepalive, productKnowledgeBase, productAutomation, productAutomationTrigger, productAutomationWorker, paymentEventWorker, productSync, credentials, apiKeyCredentials, openaiSettings, modelProviderRuntime, dashboard, messages, autoReply, autoReplyRepair, autoReplyAgentSettings, autoReplyActivity, redisRealtime, verificationRecoveryBridge, imOwnerServer, workspace, piSkills, workspaceCommands, workspaceRuntime, qrLogin, xianyu, xianyuItemDetail, objectStorage, xianyuIm,
     server, verification, verificationRealtime, verificationBrowser, passwordLogin, passwordRelogin,
     async listen() {
       await verification?.coordinator.start();
