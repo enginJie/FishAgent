@@ -494,3 +494,31 @@ test('L2 browser renewal rejects when returned cookie2 is unchanged from injecte
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test('Codex P2 regression: hasLogin.do with content.success=true but data.hasLogin=false is rejected for both proactive and reactive calls', async () => {
+  const keepalive = new XianyuSessionKeepaliveService({
+    browserRenewEnabled: false,
+    l1FailureCooldownMs: 0,
+    passportKeepaliveIntervalMs: 0,
+    resolveExpectedUserId: async () => '2683455859',
+    resolveFetch: async () => async () => jsonResponse({
+      content: { success: true, data: { hasLogin: false } },
+    }),
+  });
+
+  const proactive = await keepalive.proactivePassportKeepalive({
+    adminId: 'admin-1',
+    accountId: 'acc-p2',
+    cookieHeader: 'unb=2683455859; cookie2=old_c2',
+  });
+  assert.equal(proactive.renewed, false);
+  assert.equal(proactive.reason, 'has_login_rejected');
+
+  const reactive = await keepalive.attemptReactiveRenewal({
+    adminId: 'admin-1',
+    accountId: 'acc-p2',
+    cookieHeader: 'unb=2683455859; cookie2=old_c2',
+  });
+  assert.equal(reactive.renewed, false);
+  assert.equal(reactive.reason, 'has_login_rejected');
+});

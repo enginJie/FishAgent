@@ -294,7 +294,7 @@ export class XianyuSessionKeepaliveService {
       const content = record(payload?.content);
       const data = record(content.data);
       const hasError = payload?.hasError === true || content.success === false;
-      const loginConfirmed = !hasError && (content.success === true || data.hasLogin === true);
+      const loginConfirmed = !hasError && data.hasLogin === true;
       if (!response.ok || !loginConfirmed) {
         console.warn(JSON.stringify({
           component: 'xianyu-session-keepalive',
