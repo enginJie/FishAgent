@@ -16,6 +16,10 @@ export interface ProductsApi {
   createDraft(input: ProductDraftInput, options?: { idempotencyKey?: string }): Promise<ProductVM>;
   updateDraft(productId: string, patch: ProductDraftPatch, options: { configVersion: number; idempotencyKey?: string }): Promise<ProductVM>;
   deleteDraft?(productId: string, options?: { idempotencyKey?: string }): Promise<{ deleted: true; product: ProductVM }>;
+  downshelfRemote?(productId: string, options?: { reason?: string; idempotencyKey?: string }): Promise<{ action: 'downshelf'; itemId: string; product: ProductVM }>;
+  editRemote?(productId: string, patch: { title?: string; description?: string; priceMinor?: number; originalPriceMinor?: number; postageMode?: ProductPostageMode; postageMinor?: number; allowBelowHardFloor?: boolean }, options?: { idempotencyKey?: string }): Promise<{ action: 'remote_edit'; itemId: string; product: ProductVM }>;
+  reshelfRemote?(productId: string, patch?: { title?: string; description?: string; priceMinor?: number }, options?: { idempotencyKey?: string }): Promise<{ action: 'reshelf'; itemId: string; product: ProductVM }>;
+  deleteRemote?(productId: string, options?: { reason?: string; idempotencyKey?: string }): Promise<{ action: 'remote_delete'; itemId: string; product: ProductVM }>;
   updateKnowledgeBase(productId: string, input: { accountId: string; knowledgeBase: string | null; configVersion: number; idempotencyKey?: string }): Promise<ProductVM>;
   generateKnowledgeBaseFromConversations(productId: string, input: { accountId: string; configVersion: number; idempotencyKey?: string }): Promise<ProductKnowledgeBaseActionVM>;
   optimizeKnowledgeBase(productId: string, input: { accountId: string; configVersion: number; idempotencyKey?: string }): Promise<ProductKnowledgeBaseActionVM>;
@@ -455,6 +459,50 @@ export function createProductsApi(transport: ProductsApiTransport): ProductsApi 
       const result = unwrapEnvelope(payload);
       return { deleted: true as const, product: toProductVM(result.product) };
     },
+    async downshelfRemote(productId, options = {}) {
+      const postRequest = requireTransportMethod(transport, 'post');
+      const payload = await postRequest<{ action: 'downshelf'; itemId: string; product: ProductPayload } | ApiEnvelope<{ action: 'downshelf'; itemId: string; product: ProductPayload }>>(`/api/v1/products/${encodeURIComponent(productId)}/downshelf`, {
+        ...(options.reason ? { reason: options.reason } : {}),
+      }, {
+        headers: {
+          'Idempotency-Key': options.idempotencyKey ?? idempotencyKey('product-downshelf'),
+        },
+      });
+      const result = unwrapEnvelope(payload);
+      return { action: 'downshelf' as const, itemId: result.itemId, product: toProductVM(result.product) };
+    },
+    async editRemote(productId, patch, options = {}) {
+      const postRequest = requireTransportMethod(transport, 'post');
+      const payload = await postRequest<{ action: 'remote_edit'; itemId: string; product: ProductPayload } | ApiEnvelope<{ action: 'remote_edit'; itemId: string; product: ProductPayload }>>(`/api/v1/products/${encodeURIComponent(productId)}/remote-edit`, patch, {
+        headers: {
+          'Idempotency-Key': options.idempotencyKey ?? idempotencyKey('product-remote-edit'),
+        },
+      });
+      const result = unwrapEnvelope(payload);
+      return { action: 'remote_edit' as const, itemId: result.itemId, product: toProductVM(result.product) };
+    },
+    async reshelfRemote(productId, patch = {}, options = {}) {
+      const postRequest = requireTransportMethod(transport, 'post');
+      const payload = await postRequest<{ action: 'reshelf'; itemId: string; product: ProductPayload } | ApiEnvelope<{ action: 'reshelf'; itemId: string; product: ProductPayload }>>(`/api/v1/products/${encodeURIComponent(productId)}/reshelf`, patch, {
+        headers: {
+          'Idempotency-Key': options.idempotencyKey ?? idempotencyKey('product-reshelf'),
+        },
+      });
+      const result = unwrapEnvelope(payload);
+      return { action: 'reshelf' as const, itemId: result.itemId, product: toProductVM(result.product) };
+    },
+    async deleteRemote(productId, options = {}) {
+      const postRequest = requireTransportMethod(transport, 'post');
+      const payload = await postRequest<{ action: 'remote_delete'; itemId: string; product: ProductPayload } | ApiEnvelope<{ action: 'remote_delete'; itemId: string; product: ProductPayload }>>(`/api/v1/products/${encodeURIComponent(productId)}/remote-delete`, {
+        ...(options.reason ? { reason: options.reason } : {}),
+      }, {
+        headers: {
+          'Idempotency-Key': options.idempotencyKey ?? idempotencyKey('product-remote-delete'),
+        },
+      });
+      const result = unwrapEnvelope(payload);
+      return { action: 'remote_delete' as const, itemId: result.itemId, product: toProductVM(result.product) };
+    },
     async updateKnowledgeBase(productId, input) {
       const patchRequest = requireTransportMethod(transport, 'patch');
       const payload = await patchRequest<ProductPayload | ApiEnvelope<ProductPayload>>(`/api/v1/products/${encodeURIComponent(productId)}`, {
@@ -616,6 +664,63 @@ export function createMockProductsApi(seed: ProductVM[] = [
       }
       seed.splice(index, 1);
       return { deleted: true as const, product };
+    },
+    async downshelfRemote(productId) {
+      const product = seed.find((item) => item.id === productId);
+      if (!product) throw new Error('PRODUCT_NOT_FOUND');
+      if (!product.externalProductRef) {
+        const error = new Error('该商品尚未发布到闲鱼，无法执行远端下架') as Error & { status?: number };
+        error.status = 409;
+        throw error;
+      }
+      product.status = 'archived';
+      product.configVersion += 1;
+      product.updatedAt = new Date().toISOString();
+      return { action: 'downshelf' as const, itemId: product.externalProductRef, product };
+    },
+    async editRemote(productId, patch) {
+      const product = seed.find((item) => item.id === productId);
+      if (!product) throw new Error('PRODUCT_NOT_FOUND');
+      if (!product.externalProductRef) {
+        const error = new Error('该商品尚未发布到闲鱼，无法执行远端编辑') as Error & { status?: number };
+        error.status = 409;
+        throw error;
+      }
+      if (patch.title !== undefined) product.title = patch.title;
+      if (patch.description !== undefined) product.description = patch.description;
+      if (patch.priceMinor !== undefined) product.priceMinor = patch.priceMinor;
+      product.configVersion += 1;
+      product.updatedAt = new Date().toISOString();
+      return { action: 'remote_edit' as const, itemId: product.externalProductRef, product };
+    },
+    async reshelfRemote(productId, patch = {}) {
+      const product = seed.find((item) => item.id === productId);
+      if (!product) throw new Error('PRODUCT_NOT_FOUND');
+      if (!product.externalProductRef) {
+        const error = new Error('该商品尚未发布到闲鱼，无法执行重新上架') as Error & { status?: number };
+        error.status = 409;
+        throw error;
+      }
+      product.status = 'published';
+      if (patch.title !== undefined) product.title = patch.title;
+      if (patch.description !== undefined) product.description = patch.description;
+      if (patch.priceMinor !== undefined) product.priceMinor = patch.priceMinor;
+      product.configVersion += 1;
+      product.updatedAt = new Date().toISOString();
+      return { action: 'reshelf' as const, itemId: product.externalProductRef, product };
+    },
+    async deleteRemote(productId) {
+      const product = seed.find((item) => item.id === productId);
+      if (!product) throw new Error('PRODUCT_NOT_FOUND');
+      if (!product.externalProductRef) {
+        const error = new Error('该商品尚未发布到闲鱼，无法删除线上链接') as Error & { status?: number };
+        error.status = 409;
+        throw error;
+      }
+      product.status = 'archived';
+      product.configVersion += 1;
+      product.updatedAt = new Date().toISOString();
+      return { action: 'remote_delete' as const, itemId: product.externalProductRef, product };
     },
     async updateKnowledgeBase(productId, input) {
       const product = seed.find((item) => item.id === productId);

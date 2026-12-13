@@ -367,6 +367,100 @@ export function registerCatalogMcpTools(server: McpServer, backend: FishAgentMcp
   );
 
   server.registerTool(
+    'shop_get_product_remote_edit_detail',
+    {
+      title: '读取闲鱼线上商品可编辑详情',
+      description: '通过闲鱼 PC 编辑详情接口（mtop.idle.pc.idleitem.editDetail）拉取已上架/已下架商品当前的远端标题、描述、售价（分）、邮费模式与图片列表（纯只读）。',
+      inputSchema: {
+        productId: z.string().uuid().describe('本地商品 UUID（须已绑定闲鱼 externalProductRef）'),
+      },
+    },
+    async (args) => runMcpTool(backend, { toolName: 'shop_get_product_remote_edit_detail', requiredScope: 'products:read' }, args, () => backend.getProductRemoteEditDetail({ productId: args.productId })),
+  );
+
+  server.registerTool(
+    'shop_downshelf_product',
+    {
+      title: '远端下架闲鱼已上架商品（需确认）',
+      description: '调用闲鱼下架接口（mtop.taobao.idle.item.downshelf）将线上在售商品立即下架停售，并将本地状态同步为 archived。高风险外部写操作：必须向用户核对商品标题与编号并获明确确认后才传 confirmed=true。',
+      inputSchema: {
+        productId: z.string().uuid().describe('待下架的本地商品 UUID'),
+        reason: z.string().max(300).optional().describe('可选下架备注（写入审计日志）'),
+        confirmed: z.boolean().describe('必须显式为 true，确认对闲鱼线上商品执行下架'),
+      },
+    },
+    async (args) => runMcpTool(backend, { toolName: 'shop_downshelf_product', requiredScope: 'products:write' }, args, async () => {
+      assertMcpConfirmed(args.confirmed, '远端下架闲鱼商品会立即停止线上售卖，请先向用户核对商品标题、售价与编号后传入 confirmed=true');
+      return backend.downshelfProduct({ productId: args.productId, reason: args.reason });
+    }),
+  );
+
+  server.registerTool(
+    'shop_edit_remote_product',
+    {
+      title: '远端修改闲鱼已上架商品（需确认）',
+      description: '通过闲鱼 PC 编辑链路（editDetail -> edit）实时修改已上架闲鱼商品的标题、描述、售价（priceYuan，单位：元）或邮费模式，并同步更新本地商品库。内置绝对底价红线保护。必须传 confirmed=true。',
+      inputSchema: {
+        productId: z.string().uuid().describe('本地商品 UUID'),
+        title: z.string().min(1).max(200).optional().describe('新商品标题'),
+        description: z.string().min(1).max(5000).optional().describe('新商品描述'),
+        priceYuan: z.number().positive().max(1000000).optional().describe('新售价（单位：元，例如 199.90）'),
+        originalPriceYuan: z.number().min(0).max(1000000).optional().describe('新原价/划线价（单位：元）'),
+        postageMode: z.enum(['free', 'fixed', 'buyer_pays_on_delivery']).optional().describe('邮费模式：free 包邮 / fixed 固定运费 / buyer_pays_on_delivery 到付'),
+        postageYuan: z.number().min(0).max(10000).optional().describe('固定运费金额（单位：元，postageMode=fixed 时必填）'),
+        allowBelowHardFloor: z.boolean().optional().describe('默认 false（严守绝对底价红线）；仅在用户明确授权突破底价时传 true'),
+        confirmed: z.boolean().describe('必须显式为 true，确认将修改实时提交到闲鱼线上挂单'),
+      },
+    },
+    async (args) => runMcpTool(backend, { toolName: 'shop_edit_remote_product', requiredScope: 'products:write' }, args, async () => {
+      assertMcpConfirmed(args.confirmed, '远端修改会实时改动闲鱼线上商品标题/描述/价格，请先向用户复述改动明细后传入 confirmed=true');
+      const { confirmed: _confirmed, ...rest } = args;
+      return backend.editRemoteProduct(rest);
+    }),
+  );
+
+  server.registerTool(
+    'shop_reshelf_product',
+    {
+      title: '将已下架闲鱼商品重新上架（需确认）',
+      description: '通过闲鱼 PC 编辑重上架链路将已下架/archived 的闲鱼商品恢复在售，并支持顺带修改标题、描述、售价（priceYuan，单位：元）或邮费。必须传 confirmed=true。',
+      inputSchema: {
+        productId: z.string().uuid().describe('本地商品 UUID'),
+        title: z.string().min(1).max(200).optional().describe('可选新标题'),
+        description: z.string().min(1).max(5000).optional().describe('可选新描述'),
+        priceYuan: z.number().positive().max(1000000).optional().describe('可选新售价（单位：元）'),
+        originalPriceYuan: z.number().min(0).max(1000000).optional().describe('可选新原价（单位：元）'),
+        postageMode: z.enum(['free', 'fixed', 'buyer_pays_on_delivery']).optional().describe('可选邮费模式'),
+        postageYuan: z.number().min(0).max(10000).optional().describe('可选固定运费（单位：元）'),
+        allowBelowHardFloor: z.boolean().optional().describe('是否允许低于绝对底价红线，默认 false'),
+        confirmed: z.boolean().describe('必须显式为 true，确认将商品重新上架到闲鱼'),
+      },
+    },
+    async (args) => runMcpTool(backend, { toolName: 'shop_reshelf_product', requiredScope: 'products:write' }, args, async () => {
+      assertMcpConfirmed(args.confirmed, '重新上架会将闲鱼商品恢复为公开可拍状态，请先向用户确认标题与售价后传入 confirmed=true');
+      const { confirmed: _confirmed, ...rest } = args;
+      return backend.reshelfProduct(rest);
+    }),
+  );
+
+  server.registerTool(
+    'shop_delete_remote_product',
+    {
+      title: '彻底删除闲鱼线上商品（极高危需确认）',
+      description: '调用闲鱼删除接口（mtop.alibaba.idle.seller.pc.item.delete）永久删除闲鱼线上商品链接，并在本地归档（若存在未完结订单会被自动拦截）。不可逆操作：必须向用户重点确认后才传 confirmed=true。',
+      inputSchema: {
+        productId: z.string().uuid().describe('待删除的本地商品 UUID'),
+        reason: z.string().max(300).optional().describe('可选删除原因（写入审计日志）'),
+        confirmed: z.boolean().describe('必须显式为 true，确认永久删除闲鱼线上商品'),
+      },
+    },
+    async (args) => runMcpTool(backend, { toolName: 'shop_delete_remote_product', requiredScope: 'products:write' }, args, async () => {
+      assertMcpConfirmed(args.confirmed, '删除闲鱼线上商品不可撤销，请先向用户重点核对标题与编号，建议优先考虑下架；明确确认后才传入 confirmed=true');
+      return backend.deleteRemoteProduct({ productId: args.productId, reason: args.reason });
+    }),
+  );
+
+  server.registerTool(
     'shop_optimize_product_description',
     {
       title: 'AI 优化闲鱼商品文案',

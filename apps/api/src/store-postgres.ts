@@ -1183,6 +1183,7 @@ export class PostgresStore implements Store {
     if (input.patch.defaultReplyTemplate !== undefined) add('default_reply_template', input.patch.defaultReplyTemplate);
     if (input.patch.knowledgeBase !== undefined) add('knowledge_base', input.patch.knowledgeBase);
     if (input.patch.priceMinor !== undefined) add('price_minor', input.patch.priceMinor);
+    if (input.patch.status !== undefined) add('status', input.patch.status);
     if (fields.length === 0) throw new Error('PRODUCT_PATCH_EMPTY');
     fields.push('config_version=config_version+1', 'updated_at=now()');
     const result = await this.pool.query(`update products.products set ${fields.join(', ')} where id=$1 and config_version=$2 returning *`, values);

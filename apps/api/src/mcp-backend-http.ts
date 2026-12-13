@@ -137,6 +137,27 @@ export function createHttpProxyMcpBackend(options: {
       });
     },
     deleteProductDraft: (input) => apiCall('DELETE', `/api/v1/products/${encodeURIComponent(input.productId)}`, undefined, idempotency()),
+    getProductRemoteEditDetail: (input) => apiCall('GET', `/api/v1/products/${encodeURIComponent(input.productId)}/remote-edit-detail`),
+    downshelfProduct: (input) => apiCall('POST', `/api/v1/products/${encodeURIComponent(input.productId)}/downshelf`, { reason: input.reason }, idempotency()),
+    editRemoteProduct: (input) => apiCall('POST', `/api/v1/products/${encodeURIComponent(input.productId)}/remote-edit`, {
+      title: input.title,
+      description: input.description,
+      priceMinor: input.priceYuan !== undefined ? Math.round(input.priceYuan * 100) : undefined,
+      originalPriceMinor: input.originalPriceYuan !== undefined ? Math.round(input.originalPriceYuan * 100) : undefined,
+      postageMode: input.postageMode,
+      postageMinor: input.postageYuan !== undefined ? Math.round(input.postageYuan * 100) : undefined,
+      allowBelowHardFloor: input.allowBelowHardFloor,
+    }, idempotency()),
+    reshelfProduct: (input) => apiCall('POST', `/api/v1/products/${encodeURIComponent(input.productId)}/reshelf`, {
+      title: input.title,
+      description: input.description,
+      priceMinor: input.priceYuan !== undefined ? Math.round(input.priceYuan * 100) : undefined,
+      originalPriceMinor: input.originalPriceYuan !== undefined ? Math.round(input.originalPriceYuan * 100) : undefined,
+      postageMode: input.postageMode,
+      postageMinor: input.postageYuan !== undefined ? Math.round(input.postageYuan * 100) : undefined,
+      allowBelowHardFloor: input.allowBelowHardFloor,
+    }, idempotency()),
+    deleteRemoteProduct: (input) => apiCall('POST', `/api/v1/products/${encodeURIComponent(input.productId)}/remote-delete`, { reason: input.reason }, idempotency()),
     optimizeProductDescription: (input) => apiCall('POST', '/api/v1/products/publish/optimize-description', {
       accountId: input.accountId,
       title: input.title,

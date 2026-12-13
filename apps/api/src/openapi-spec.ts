@@ -6,7 +6,7 @@ export function buildOpenApiSpec(serverUrl = '/'): Record<string, unknown> {
     openapi: '3.1.0',
     info: {
       title: 'FishAgent Open API',
-      version: '0.3.0',
+      version: '0.4.0',
       description: 'FishAgent 自托管闲鱼 AI 运营平台开放 REST API。支持通过 Authorization: Bearer fa_live_... API Key 鉴权与细粒度 Scope 授权；凭据、模型密钥、邀请码与认证管理接口保持严格 session_only。',
     },
     servers: [{ url: serverUrl }],
@@ -126,6 +126,21 @@ export function buildOpenApiSpec(serverUrl = '/'): Record<string, unknown> {
       },
       '/api/v1/products/publish/preview': {
         post: { summary: '预览闲鱼商品发布类目与规格推荐（支持 multipart 或 JSON Base64/URL 图片）', 'x-required-scope': 'products:write', responses: { '200': { description: 'Publish preview' } } },
+      },
+      '/api/v1/products/{id}/remote-edit-detail': {
+        get: { tags: ['Products'], summary: '读取闲鱼线上商品可编辑详情（mtop.idle.pc.idleitem.editDetail）', responses: { '200': { description: 'OK' } } },
+      },
+      '/api/v1/products/{id}/downshelf': {
+        post: { tags: ['Products'], summary: '远端下架闲鱼已上架商品（mtop.taobao.idle.item.downshelf）', responses: { '200': { description: 'OK' } } },
+      },
+      '/api/v1/products/{id}/remote-edit': {
+        post: { tags: ['Products'], summary: '远端修改闲鱼已上架商品（标题/描述/价格/邮费）', responses: { '200': { description: 'OK' } } },
+      },
+      '/api/v1/products/{id}/reshelf': {
+        post: { tags: ['Products'], summary: '将已下架闲鱼商品重新上架', responses: { '200': { description: 'OK' } } },
+      },
+      '/api/v1/products/{id}/remote-delete': {
+        post: { tags: ['Products'], summary: '彻底删除闲鱼线上商品（未完结订单自动拦截）', responses: { '200': { description: 'OK' } } },
       },
       '/api/v1/products/publish': {
         post: { summary: '正式发布商品到闲鱼（支持 multipart 或 JSON Base64/URL 图片）', 'x-required-scope': 'products:write', responses: { '201': { description: 'Published product' } } },

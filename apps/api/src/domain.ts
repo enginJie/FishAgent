@@ -568,6 +568,7 @@ export interface ProductPatch {
   defaultReplyTemplate?: string | null;
   knowledgeBase?: string | null;
   priceMinor?: number | null;
+  status?: ProductStatus;
 }
 
 export type InviteStatus = 'active' | 'disabled' | 'used' | 'expired' | 'deleted';
