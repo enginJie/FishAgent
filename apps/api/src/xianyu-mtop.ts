@@ -102,6 +102,25 @@ export interface XianyuChatImageUploadResult {
   cookieHeader: string;
 }
 
+export interface XianyuMtopSessionRenewInput {
+  adminId: string;
+  accountId: string;
+  api: string;
+  credential?: MtopCredential;
+  cookieHeader: string;
+  cookieSnapshot?: XianyuCookieSnapshot;
+  metadata?: Record<string, string>;
+}
+
+export interface XianyuMtopSessionRenewResult {
+  renewed: boolean;
+  verificationRequired?: boolean;
+  reason?: string;
+  cookieHeader?: string;
+  cookieSnapshot?: XianyuCookieSnapshot;
+  metadata?: Record<string, string>;
+}
+
 export interface XianyuMtopClientOptions {
   timeoutMs?: number;
   loadCredential: (adminId: string, accountId: string) => Promise<MtopCredential | undefined>;
@@ -109,6 +128,7 @@ export interface XianyuMtopClientOptions {
   onFailure?: (input: { adminId: string; accountId: string; api: string; errorCode?: string; message?: string; accountInvalid: boolean; recoveryRequest?: VerificationRecoveryRequest; credential?: MtopCredential }) => Promise<void> | void;
   onSuccess?: (input: { adminId: string; accountId: string; api: string; startedAt: string }) => Promise<void> | void;
   resolveFetch?: (adminId: string, accountId: string) => Promise<((input: string | URL, init?: RequestInit) => Promise<Response>) | undefined>;
+  sessionRenewer?: (input: XianyuMtopSessionRenewInput) => Promise<XianyuMtopSessionRenewResult>;
 }
 
 export class XianyuMtopClient {
@@ -118,6 +138,7 @@ export class XianyuMtopClient {
   private readonly onFailure?: XianyuMtopClientOptions['onFailure'];
   private readonly onSuccess?: XianyuMtopClientOptions['onSuccess'];
   private readonly resolveFetch?: XianyuMtopClientOptions['resolveFetch'];
+  private readonly sessionRenewer?: XianyuMtopClientOptions['sessionRenewer'];
 
   constructor(options: XianyuMtopClientOptions) {
     this.timeoutMs = options.timeoutMs ?? 30_000;
@@ -126,6 +147,7 @@ export class XianyuMtopClient {
     this.onFailure = options.onFailure;
     this.onSuccess = options.onSuccess;
     this.resolveFetch = options.resolveFetch;
+    this.sessionRenewer = options.sessionRenewer;
   }
 
   /** Buffer Set-Cookie deltas until the caller atomically commits this generation. */
@@ -137,7 +159,7 @@ export class XianyuMtopClient {
       loadCredential: async (admin, account) => admin === adminId && account === accountId ? snapshot : undefined,
       saveCookie: async (_admin, _account, cookieHeader, metadata) => { snapshot = { ...snapshot, cookieHeader, metadata }; },
       onFailure: input => this.onFailure?.(bindMtopCredential({ ...input }, credential)), onSuccess: this.onSuccess,
-      resolveFetch: this.resolveFetch });
+      resolveFetch: this.resolveFetch, sessionRenewer: this.sessionRenewer });
     return { client, getCredential: () => snapshot };
   }
 
@@ -556,7 +578,52 @@ export class XianyuMtopClient {
     }
     const dataValue = JSON.stringify(data);
     let lastError = 'MTOP_REQUEST_FAILED';
-    for (let attempt = 0; attempt < 3; attempt += 1) {
+    let persistedCookieHeader = initialCookieHeader;
+    let persistedMetadata = initialMetadata;
+    let sessionRenewAttempted = false;
+    let maxAttempts = 3;
+    const tryRenewExpiredSession = async (): Promise<'renewed' | 'verification_required' | 'failed'> => {
+      if (!this.sessionRenewer || sessionRenewAttempted) return 'failed';
+      sessionRenewAttempted = true;
+      const renewed = await this.sessionRenewer({
+        adminId,
+        accountId,
+        api,
+        credential,
+        cookieHeader,
+        cookieSnapshot,
+        metadata: requestMetadata,
+      }).catch(() => ({ renewed: false } as XianyuMtopSessionRenewResult));
+      if (!renewed.renewed || !renewed.cookieHeader) {
+        return renewed.verificationRequired ? 'verification_required' : 'failed';
+      }
+      cookieHeader = renewed.cookieHeader;
+      cookieSnapshot = renewed.cookieSnapshot ?? cookieSnapshotFromMetadata(renewed.metadata) ?? cookieSnapshot;
+      requestMetadata = renewed.metadata ?? (cookieSnapshot ? metadataWithCookieSnapshot(requestMetadata, cookieSnapshot) : requestMetadata);
+      try {
+        const saved = await this.saveCookie(adminId, accountId, cookieHeader, requestMetadata, credential);
+        if (saved && credential) Object.assign(credential, saved);
+      } catch (error) {
+        const code = (error as { code?: unknown } | null)?.code;
+        if (code === 'XIANYU_VERIFICATION_CREDENTIAL_CHANGED') {
+          const latest = await this.loadCredential(adminId, accountId).catch(() => undefined);
+          if (!latest?.cookieHeader) {
+            return 'failed';
+          }
+          if (credential) Object.assign(credential, structuredClone(latest));
+          cookieHeader = latest.cookieHeader;
+          cookieSnapshot = cookieSnapshotFromMetadata(latest.metadata);
+          requestMetadata = latest.metadata;
+        } else {
+          throw error;
+        }
+      }
+      persistedCookieHeader = cookieHeader;
+      persistedMetadata = requestMetadata;
+      maxAttempts = Math.min(5, maxAttempts + 2);
+      return 'renewed';
+    };
+    for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
       const isSellerRequest = isSellerApi(api);
       const isSellerOrders = api === SOLD_ORDERS_API;
       const documentUrl = requestOptions.referer ?? (isSellerRequest ? SELLER_ORDER_MANAGE_REFERER : 'https://www.goofish.com/im');
@@ -625,13 +692,27 @@ export class XianyuMtopClient {
           cookieHeader = mergeCookies(cookieHeader, setCookies);
         }
         const nextMetadata = cookieSnapshot ? metadataWithCookieSnapshot(requestMetadata, cookieSnapshot) : requestMetadata;
-        if (cookieHeader !== initialCookieHeader || JSON.stringify(nextMetadata) !== JSON.stringify(initialMetadata)) { const saved = await this.saveCookie(adminId, accountId, cookieHeader, nextMetadata, credential); if (saved && credential) Object.assign(credential, saved); }
+        if (cookieHeader !== persistedCookieHeader || JSON.stringify(nextMetadata) !== JSON.stringify(persistedMetadata)) {
+          const saved = await this.saveCookie(adminId, accountId, cookieHeader, nextMetadata, credential);
+          if (saved && credential) Object.assign(credential, saved);
+          persistedCookieHeader = cookieHeader;
+          persistedMetadata = nextMetadata;
+        }
         const raw = await response.text();
         let payload: Record<string, unknown>;
         try { payload = JSON.parse(raw) as Record<string, unknown>; }
         catch {
           const validation = inspectXianyuVerification({ url: response.url }, raw).required;
           const sessionExpired = response.status === 401 || isSessionExpiredText(raw);
+          if (!validation && sessionExpired) {
+            const renewOutcome = await tryRenewExpiredSession();
+            if (renewOutcome === 'renewed') continue;
+            if (renewOutcome === 'verification_required') {
+              const vr = { success: false, accountInvalid: true, errorCode: 'ACCOUNT_VALIDATION_REQUIRED', message: 'xianyu verification required during session renewal', cookieHeader };
+              await this.reportFailure({ adminId, accountId, api, recoveryRequest, credential, ...vr });
+              return bindMtopCredential(vr, credential);
+            }
+          }
           const result = { success: false, accountInvalid: validation || sessionExpired,
             errorCode: validation ? 'ACCOUNT_VALIDATION_REQUIRED' : sessionExpired ? 'SESSION_EXPIRED' : 'MTOP_INVALID_RESPONSE',
             message: 'xianyu returned a non-JSON response', cookieHeader };
@@ -658,6 +739,13 @@ export class XianyuMtopClient {
           return bindMtopCredential(result, credential);
         }
         if (isSessionExpired(ret)) {
+          const renewOutcome = await tryRenewExpiredSession();
+          if (renewOutcome === 'renewed') continue;
+          if (renewOutcome === 'verification_required') {
+            const vr = { success: false, accountInvalid: true, errorCode: 'ACCOUNT_VALIDATION_REQUIRED', message: retMessage || 'xianyu verification required during session renewal', response: payload, cookieHeader };
+            await this.reportFailure({ adminId, accountId, api, recoveryRequest, credential, ...vr });
+            return bindMtopCredential(vr, credential);
+          }
           const result = { success: false, accountInvalid: true, errorCode: 'SESSION_EXPIRED', message: retMessage, response: payload, cookieHeader };
           await this.reportFailure({ adminId, accountId, api, recoveryRequest, credential, ...result });
           return bindMtopCredential(result, credential);

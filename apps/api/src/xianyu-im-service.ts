@@ -16,7 +16,8 @@ import { cookieHeaderFromSnapshot, cookieSnapshotFromMetadata, normalizeCookieSn
 import type { XianyuVerificationBrowser, XianyuVerificationBrowserResult } from './xianyu-verification-browser.js';
 import type { XianyuImOwnerClient } from './xianyu-im-owner-rpc.js';
 import { planXianyuChatRefresh } from './xianyu-chat-refresh-policy.js';
-import { refreshXianyuChatRequests } from './xianyu-chat-refresh.js';
+import { refreshXianyuChatRequests, type XianyuChatRefreshOptions } from './xianyu-chat-refresh.js';
+import { XIANYU_LAST_IM_TOKEN_REFRESH_AT_KEY } from './xianyu-session-keepalive.js';
 import { recheckVerificationRisks } from './xianyu-verification-risk-recheck.js';
 import { recoverVerificationReads, XianyuReadRecoveryError } from './xianyu-verification-read-recovery.js';
 import { isImVerificationSource } from './xianyu-verification-request.js';
@@ -81,6 +82,7 @@ export class XianyuImService {
     private readonly imClientFactory: (options: XianyuImClientOptions) => XianyuImClient = options => new XianyuImClient(options),
     tradeRoleResolver?: ConversationTradeRoleResolver,
     maxAutoReplyMessageAgeMs = DEFAULT_AUTO_REPLY_MAX_MESSAGE_AGE_MS,
+    private readonly sessionKeepaliveOptions?: XianyuChatRefreshOptions,
   ) {
     this.maxAutoReplyMessageAgeMs = maxAutoReplyMessageAgeMs > 0 ? maxAutoReplyMessageAgeMs : DEFAULT_AUTO_REPLY_MAX_MESSAGE_AGE_MS;
     this.tradeRoleResolver = tradeRoleResolver ?? new ConversationTradeRoleResolver(
@@ -1003,7 +1005,7 @@ export class XianyuImService {
           token = await (retrySession?.client ?? this.mtop).fetchImToken(adminId, account.id, deviceId);
           if (token.success && token.accessToken) {
             const buffered = retrySession?.getCredential() ?? retryExpected;
-            const saved = await this.store.commitCredentialRefresh({ adminId, accountId: account.id, expected: retryExpected, cookieHeader: token.cookieHeader, accessToken: token.accessToken, deviceId, metadata: buffered.metadata ?? retryExpected.metadata });
+            const saved = await this.store.commitCredentialRefresh({ adminId, accountId: account.id, expected: retryExpected, cookieHeader: token.cookieHeader, accessToken: token.accessToken, deviceId, metadata: { ...(buffered.metadata ?? retryExpected.metadata), [XIANYU_LAST_IM_TOKEN_REFRESH_AT_KEY]: new Date().toISOString() } });
             if (!saved) {
               if (completed.verificationSessionId) await this.verificationBrowser?.failSession?.(completed.verificationSessionId, 'VERIFICATION_CREDENTIAL_CHANGED');
               throw new ServiceError(409, 'XIANYU_VERIFICATION_CREDENTIAL_CHANGED', '账号凭证已变化');
@@ -1020,7 +1022,7 @@ export class XianyuImService {
       throw new ServiceError(statusCode, token.errorCode ?? 'IM_TOKEN_FAILED', message);
     }
     const buffered = isolated?.getCredential() ?? initial;
-    const saved = await this.store.commitCredentialRefresh({ adminId, accountId: account.id, expected: initial, cookieHeader: token.cookieHeader, accessToken: token.accessToken, deviceId, metadata: buffered.metadata ?? initial.metadata });
+    const saved = await this.store.commitCredentialRefresh({ adminId, accountId: account.id, expected: initial, cookieHeader: token.cookieHeader, accessToken: token.accessToken, deviceId, metadata: { ...(buffered.metadata ?? initial.metadata), [XIANYU_LAST_IM_TOKEN_REFRESH_AT_KEY]: new Date().toISOString() } });
     if (!saved) throw new ServiceError(409, 'XIANYU_VERIFICATION_CREDENTIAL_CHANGED', '账号凭证已变化');
     return remember(saved);
   }
@@ -1076,7 +1078,8 @@ export class XianyuImService {
       let committed = false;
       const tokenTask = Promise.resolve().then(async () => {
         const next = await refreshXianyuChatRequests(this.mtop, adminId, account,
-          { ...credential, deviceId: credential.deviceId ?? this.clients.get(key)?.deviceId });
+          { ...credential, deviceId: credential.deviceId ?? this.clients.get(key)?.deviceId },
+          this.sessionKeepaliveOptions);
         if (this.closed) throw new ServiceError(409, 'CREDENTIAL_REFRESH_CANCELLED', '会话维护已停止');
         // Cookie deltas have only touched the request-local snapshot so far.
         const saved = await this.store.commitCredentialRefresh({ adminId, accountId, expected: credential,

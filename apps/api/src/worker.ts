@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import dns from 'node:dns';
 import { createApp } from './app.js';
 import { loadConfig } from './config.js';
 import { InboundInboxWorker } from './inbound-inbox-worker.js';
@@ -9,6 +10,9 @@ import { ProductAutomationReminderWorker } from './product-automation-reminder-w
 import { AccountRiskAlertWorker } from './account-risk-alert-worker.js';
 
 const config = loadConfig();
+if (config.xianyuPreferIpv4 !== false) {
+  try { dns.setDefaultResultOrder('ipv4first'); } catch { /* ignore unsupported runtimes */ }
+}
 const runtime = createApp(config, { verificationRecoveryOwner: false,
   imOwnerUrl: process.env.XIANYU_IM_OWNER_URL?.trim() || `http://127.0.0.1:${config.port}` });
 const workerId = `inbound-inbox:${process.pid}:${crypto.randomUUID()}`;

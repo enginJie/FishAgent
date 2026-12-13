@@ -3,7 +3,8 @@ import type { VerificationSubject } from './verification-domain.js';
 import { mkdir, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { normalizeCookieSnapshot, type XianyuCookieSnapshot } from './xianyu-cookie-jar.js';
+import { XIANYU_TOP_SITE, cookieValue as snapshotCookieValue, normalizeCookieSnapshot, type XianyuCookieSnapshot } from './xianyu-cookie-jar.js';
+import { inspectXianyuVerification } from './xianyu-verification-response.js';
 import { createPatchrightVerificationBrowserFactory } from './patchright-verification-browser.js';
 import { XIANYU_USER_AGENT, xianyuSessionUserAgent } from './xianyu-browser-identity.js';
 import type { XianyuVerificationBrowserFactory, XianyuVerificationContext, XianyuVerificationCookie, XianyuVerificationPage } from './xianyu-browser-port.js';
@@ -42,6 +43,15 @@ export interface XianyuVerificationBrowserResult {
   cookieSnapshot: XianyuCookieSnapshot;
   imToken?: XianyuBrowserImToken;
   verifiedRead?: { api: string; userId: string };
+}
+
+export interface XianyuSilentSessionRenewResult {
+  renewed: boolean;
+  finalUrl?: string;
+  cookieSnapshot?: XianyuCookieSnapshot;
+  clickedQuickEnter?: boolean;
+  verificationRequired?: boolean;
+  reason?: string;
 }
 
 const DEFAULT_MAX_WAIT_MS = 3 * 60_000;
@@ -309,6 +319,147 @@ export class XianyuVerificationBrowser {
     }
   }
 
+  /**
+   * L2 headless session renewal using the account's persistent Chrome profile.
+   * Navigates to Goofish `/bought` (a strong-auth page that triggers cookie2 /
+   * sgcookie / _tb_token_ issuance) and clicks the "快速进入" quick-enter
+   * button inside `#alibaba-login-box` if remembered by the browser profile.
+   *
+   * Never solves sliders or enters retry loops — if a challenge appears, it
+   * aborts immediately so verification handling stays strictly controlled.
+   */
+  async attemptSilentSessionRenewal(input: {
+    profileKey: string;
+    expectedUserId?: string;
+    initialCookieSnapshot?: XianyuCookieSnapshot;
+    userAgent?: string;
+    timeoutMs?: number;
+  }): Promise<XianyuSilentSessionRenewResult> {
+    if (this.mode === 'disabled') {
+      return { renewed: false, reason: 'browser_disabled' };
+    }
+    const timeoutMs = Math.max(5_000, Math.min(60_000, Math.floor(input.timeoutMs ?? 25_000)));
+    const profileDir = await this.resolveProfileDir(input.profileKey);
+    const profileLockKey = normalizeProfileLockKey(profileDir);
+
+    const previous = profileVerificationTails.get(profileLockKey) ?? Promise.resolve();
+    let release!: () => void;
+    const current = new Promise<void>((resolve) => { release = resolve; });
+    const tail = previous.then(() => current);
+    profileVerificationTails.set(profileLockKey, tail);
+
+    try {
+      await previous;
+      return await this.runSilentSessionRenewal(input, profileDir, timeoutMs);
+    } finally {
+      release();
+      if (profileVerificationTails.get(profileLockKey) === tail) profileVerificationTails.delete(profileLockKey);
+    }
+  }
+
+  private async runSilentSessionRenewal(
+    input: {
+      profileKey: string;
+      expectedUserId?: string;
+      initialCookieSnapshot?: XianyuCookieSnapshot;
+      userAgent?: string;
+    },
+    profileDir: string,
+    timeoutMs: number,
+  ): Promise<XianyuSilentSessionRenewResult> {
+    const releaseProfileLock = await acquireXianyuVerificationProfileLock(profileDir, timeoutMs);
+    try {
+      const context = await this.browserFactory.launchPersistentContext({
+        profileDir,
+        headless: true,
+        hideWindow: true,
+        executablePath: this.executablePath,
+        userAgent: input.userAgent === undefined ? this.userAgent : xianyuSessionUserAgent(input.userAgent),
+      });
+      try {
+        await context.addInitScript({ content: buildAutomationEvasionScript() });
+        const page = await this.reuseVerificationPage(context);
+        const initialSnapshot = normalizeCookieSnapshot(input.initialCookieSnapshot) ?? [];
+        const initialCookie2 = snapshotCookieValue(initialSnapshot, 'cookie2', 'https://h5api.m.goofish.com/', XIANYU_TOP_SITE);
+        if (initialSnapshot.length > 0) {
+          await context.addCookies(toBrowserCookies(initialSnapshot, 'https://www.goofish.com/')).catch(() => undefined);
+        }
+
+        const boughtUrl = 'https://www.goofish.com/bought';
+        await page.goto(boughtUrl, { waitUntil: 'domcontentloaded', timeout: Math.min(timeoutMs, 15_000) });
+        await sleep(1_500);
+
+        const initialCheck = await inspectSilentRenewalPage(page);
+        if (initialCheck.verificationRequired) {
+          return { renewed: false, finalUrl: initialCheck.url, verificationRequired: true, reason: 'browser_verification_required' };
+        }
+
+        let clickedQuickEnter = false;
+        clickedQuickEnter = await clickQuickEnterButton(page);
+        if (clickedQuickEnter) {
+          await sleep(3_000);
+          const afterClick = await inspectSilentRenewalPage(page);
+          if (afterClick.verificationRequired) {
+            return {
+              renewed: false,
+              finalUrl: afterClick.url,
+              clickedQuickEnter: true,
+              verificationRequired: true,
+              reason: 'browser_verification_required_after_click',
+            };
+          }
+        }
+
+        let snapshot = mapCookies(await context.cookies());
+        const hasMtopToken = Boolean(snapshotCookieValue(snapshot, '_m_h5_tk', 'https://h5api.m.goofish.com/', XIANYU_TOP_SITE));
+        const hasCookie2 = Boolean(snapshotCookieValue(snapshot, 'cookie2', 'https://h5api.m.goofish.com/', XIANYU_TOP_SITE));
+        if (hasCookie2 && !hasMtopToken) {
+          await page.goto('https://www.goofish.com/im', { waitUntil: 'domcontentloaded', timeout: Math.min(timeoutMs, 12_000) }).catch(() => undefined);
+          await sleep(1_500);
+          const imCheck = await inspectSilentRenewalPage(page);
+          if (imCheck.verificationRequired) {
+            return { renewed: false, finalUrl: imCheck.url, clickedQuickEnter, verificationRequired: true, reason: 'browser_verification_required' };
+          }
+          snapshot = mapCookies(await context.cookies());
+        }
+
+        const finalCheck = await inspectSilentRenewalPage(page);
+        if (finalCheck.verificationRequired) {
+          return { renewed: false, finalUrl: finalCheck.url, clickedQuickEnter, verificationRequired: true, reason: 'browser_verification_required' };
+        }
+        const finalUrl = finalCheck.url;
+        const unb = snapshotCookieValue(snapshot, 'unb', 'https://h5api.m.goofish.com/', XIANYU_TOP_SITE);
+        const cookie2 = snapshotCookieValue(snapshot, 'cookie2', 'https://h5api.m.goofish.com/', XIANYU_TOP_SITE);
+        if (!cookie2 || !unb) {
+          return { renewed: false, finalUrl, clickedQuickEnter, reason: 'browser_session_not_authenticated' };
+        }
+        if (input.expectedUserId && unb.replace(/^0+/, '') !== input.expectedUserId.trim().replace(/^0+/, '')) {
+          return { renewed: false, finalUrl, clickedQuickEnter, reason: 'SESSION_RENEW_IDENTITY_MISMATCH' };
+        }
+        const cookie2Changed = !initialCookie2 || cookie2 !== initialCookie2;
+        if (finalCheck.loginRequired || !cookie2Changed) {
+          return {
+            renewed: false,
+            finalUrl,
+            clickedQuickEnter,
+            reason: finalCheck.loginRequired ? 'browser_login_wall_remaining' : 'browser_cookie2_unchanged',
+          };
+        }
+        return {
+          renewed: true,
+          finalUrl,
+          cookieSnapshot: snapshot,
+          clickedQuickEnter,
+        };
+      } finally {
+        await closeVerificationPages(context);
+        await context.close().catch(() => undefined);
+      }
+    } finally {
+      await releaseProfileLock();
+    }
+  }
+
   private async resolveProfileDir(profileKey = 'default'): Promise<string> {
     const root = resolve(this.configuredUserDataDir ?? resolveDefaultVerificationUserDataDir());
     const safeKey = sanitizeProfileKey(profileKey);
@@ -444,4 +595,52 @@ function assertVerificationUrl(value: string): void {
 
 function sleep(delayMs: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, delayMs));
+}
+
+async function inspectSilentRenewalPage(page: XianyuVerificationPage): Promise<{ url: string; verificationRequired: boolean; loginRequired: boolean }> {
+  const url = page.url();
+  const rawBody = await page.evaluate(() => document.body?.innerText?.slice(0, 600) ?? '').catch(() => '');
+  const bodyText = typeof rawBody === 'string' ? rawBody : '';
+  const verificationRequired = inspectXianyuVerification({ url }, bodyText).required
+    || /punish|captcha|_____tmd_____|baxia/i.test(`${url} ${bodyText}`);
+  const loginRequired = /login\.taobao\.com|passport\.goofish\.com\/newlogin|qrcode-login/i.test(url)
+    || /手机扫码登录|密码登录|请先登录/.test(bodyText);
+  return { url, verificationRequired, loginRequired };
+}
+
+async function clickQuickEnterButton(page: XianyuVerificationPage): Promise<boolean> {
+  const tryClickInTarget = async (target: { evaluate: XianyuVerificationPage['evaluate'] }): Promise<boolean> => {
+    try {
+      return await target.evaluate(() => {
+        const matchText = (el: Element): boolean => {
+          const text = (el.textContent ?? '').replace(/\s+/g, '');
+          return text === '快速进入' || text === '一键登录' || text === '快捷登录' || text.includes('快速进入');
+        };
+        const root = document.querySelector('#alibaba-login-box, .login-box, .quick-login, form') ?? document.body;
+        if (!root) return false;
+        const candidates = [...root.querySelectorAll('button, a, [role="button"], .fm-button, [class*="quick"], [class*="login-btn"]')];
+        const targetEl = candidates.find((el) => {
+          if (!matchText(el)) return false;
+          const style = window.getComputedStyle(el);
+          return style.display !== 'none' && style.visibility !== 'hidden';
+        });
+        if (!targetEl || !(targetEl instanceof HTMLElement)) return false;
+        targetEl.click();
+        return true;
+      });
+    } catch {
+      return false;
+    }
+  };
+
+  if (await tryClickInTarget(page)) return true;
+  if (typeof page.frames === 'function') {
+    for (const frame of page.frames()) {
+      const candidate = frame as unknown as { evaluate?: XianyuVerificationPage['evaluate'] };
+      if (typeof candidate.evaluate === 'function' && await tryClickInTarget({ evaluate: candidate.evaluate.bind(frame) })) {
+        return true;
+      }
+    }
+  }
+  return false;
 }
