@@ -351,13 +351,12 @@ export class XianyuListingOpsAdapter implements XianyuListingOpsPort {
     );
     const mapped = mapMtopOutcome(result, { defaultErrorCode: 'REPRICE_FAILED', defaultMessage: '闲鱼商品调价失败' });
     if (mapped.unsupportedOnWeb) {
-      const fallback = await this.editRemoteItem({
+      return this.editRemoteItem({
         adminId: input.adminId,
         accountId: input.accountId,
         externalItemId: itemId,
         patch: { priceMinor: input.targetPriceMinor },
       });
-      if (fallback.success) return fallback;
     }
     return mapped;
   }

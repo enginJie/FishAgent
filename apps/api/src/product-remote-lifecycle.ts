@@ -5,6 +5,7 @@ import type { ListingOpResult, RemoteItemEditPatch, RemoteItemEditSummary, Remot
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const TERMINAL_ORDER_STATUSES = new Set(['completed', 'closed', 'cancelled', 'refunded']);
+const ACTIVE_AFTER_SALES_STATUSES = new Set(['requested', 'refunding', 'in_progress', 'disputed']);
 
 export interface RemoteLifecycleAuditFn {
   (input: {
@@ -130,19 +131,15 @@ export class ProductRemoteLifecycleService {
 
   private async assertHardFloorGuard(adminId: string, productId: string, priceMinor: number | undefined, allowBelowHardFloor: unknown): Promise<void> {
     if (priceMinor === undefined || allowBelowHardFloor === true || !this.opsRiskPricing) return;
-    try {
-      const pricing = await this.opsRiskPricing.getProductPricingPolicy(adminId, productId);
-      const effectiveFloor = pricing.effectiveHardFloorMinor;
-      if (effectiveFloor !== undefined && effectiveFloor > 0 && priceMinor < effectiveFloor) {
-        throw new ServiceError(
-          409,
-          'PRICE_BELOW_HARD_FLOOR',
-          `目标售价 ¥${(priceMinor / 100).toFixed(2)} 低于该商品绝对底价红线 ¥${(effectiveFloor / 100).toFixed(2)}，已拒绝远端调价（如需强行低于底价请先调低底价或显式传 allowBelowHardFloor=true）`,
-          { targetPriceMinor: priceMinor, effectiveHardFloorMinor: effectiveFloor },
-        );
-      }
-    } catch (error) {
-      if (error instanceof ServiceError) throw error;
+    const pricing = await this.opsRiskPricing.getProductPricingPolicy(adminId, productId);
+    const effectiveFloor = pricing.effectiveHardFloorMinor;
+    if (effectiveFloor !== undefined && effectiveFloor > 0 && priceMinor < effectiveFloor) {
+      throw new ServiceError(
+        409,
+        'PRICE_BELOW_HARD_FLOOR',
+        `目标售价 ¥${(priceMinor / 100).toFixed(2)} 低于该商品绝对底价红线 ¥${(effectiveFloor / 100).toFixed(2)}，已拒绝远端调价（如需强行低于底价请先调低底价或显式传 allowBelowHardFloor=true）`,
+        { targetPriceMinor: priceMinor, effectiveHardFloorMinor: effectiveFloor },
+      );
     }
   }
 
@@ -312,15 +309,23 @@ export class ProductRemoteLifecycleService {
     if (!this.listingOps.deleteRemoteItem) {
       throw new ServiceError(501, 'REMOTE_LIFECYCLE_UNSUPPORTED', '当前闲鱼适配器不支持删除线上商品');
     }
-    // Protect active/in-flight orders from accidental permanent remote deletion.
-    const orders = await this.store.listOrders(input.adminId, { accountId: product.accountId, page: 1, pageSize: 100 });
-    const hasActiveOrder = orders.items.some(
-      (order) =>
-        (order.productId === product.id || order.itemId === itemId)
-        && !TERMINAL_ORDER_STATUSES.has(order.orderStatus),
-    );
+    // Protect active/in-flight orders (and completed orders with active after-sales/refunds) across all pages.
+    let page = 1;
+    let totalPages = 1;
+    let hasActiveOrder = false;
+    while (page <= totalPages && !hasActiveOrder) {
+      const orders = await this.store.listOrders(input.adminId, { accountId: product.accountId, page, pageSize: 100 });
+      totalPages = Math.max(1, orders.totalPages);
+      hasActiveOrder = orders.items.some((order) => {
+        if (order.productId !== product.id && order.itemId !== itemId) return false;
+        if (!TERMINAL_ORDER_STATUSES.has(order.orderStatus)) return true;
+        if (order.afterSalesStatus && ACTIVE_AFTER_SALES_STATUSES.has(order.afterSalesStatus)) return true;
+        return false;
+      });
+      page += 1;
+    }
     if (hasActiveOrder) {
-      throw new ServiceError(409, 'PRODUCT_HAS_ACTIVE_ORDERS', '该商品存在进行中的未完结订单，禁止删除闲鱼线上链接（可先下架停售）');
+      throw new ServiceError(409, 'PRODUCT_HAS_ACTIVE_ORDERS', '该商品存在进行中的未完结订单或售后退款流程，禁止删除闲鱼线上链接（可先下架停售）');
     }
 
     const remoteResult = await this.listingOps.deleteRemoteItem({

@@ -485,3 +485,156 @@ test('MarketService auto-pauses monitor rules when account returns SESSION_EXPIR
     await runtime.close();
   }
 });
+
+test('Codex review regressions: reprice fallback propagates riskTriggered, hard-floor fails closed, remoteDelete paginates all orders & blocks active after-sales', async () => {
+  // Regression #2: edit fallback failure propagates riskTriggered and errorCode
+  const riskyMtop = {
+    async callApi(_adminId: string, _accountId: string, api: string) {
+      if (api === 'mtop.idle.pc.idleitem.updateprice') {
+        return { success: false, errorCode: 'FAIL_SYS_API_NOT_FOUND', message: 'API_NOT_FOUND' };
+      }
+      if (api === 'mtop.idle.pc.idleitem.editDetail') {
+        return { success: false, errorCode: 'FAIL_SYS_USER_VALIDATE', message: '需要安全验证' };
+      }
+      return { success: true };
+    },
+  } as unknown as XianyuMtopClient;
+  const riskyAdapter = new XianyuListingOpsAdapter(riskyMtop);
+  const repriceRisk = await riskyAdapter.updateItemPrice({
+    adminId: 'a1',
+    accountId: 'acc1',
+    externalItemId: '9999',
+    targetPriceMinor: 12000,
+  });
+  assert.equal(repriceRisk.success, false);
+  assert.equal(repriceRisk.riskTriggered, true);
+  assert.equal(repriceRisk.errorCode, 'FAIL_SYS_USER_VALIDATE');
+
+  // Regressions #1, #3, #4 via bootApp
+  const noopListingOps: XianyuListingOpsPort = {
+    async polishItem() { return { success: true, riskTriggered: false }; },
+    async updateItemPrice() { return { success: true, riskTriggered: false }; },
+    async editRemoteItem() { return { success: true, riskTriggered: false }; },
+    async deleteRemoteItem() { return { success: true, riskTriggered: false }; },
+  };
+  const { runtime, adminId } = await bootApp({ listingOpsPort: noopListingOps });
+  try {
+    const acc = await runtime.store.createAccount({ adminId, platform: 'xianyu', sellerRef: 'seller-codex', displayName: 'Codex校验号', status: 'active' });
+    const prodAfterSales = await runtime.store.createProduct({
+      adminId,
+      accountId: acc.id,
+      externalProductRef: '8800000001',
+      title: '售后中商品',
+      priceMinor: 20000,
+      status: 'published',
+      source: 'xianyu',
+    });
+    const prodPage2 = await runtime.store.createProduct({
+      adminId,
+      accountId: acc.id,
+      externalProductRef: '8800000002',
+      title: '第二页订单商品',
+      priceMinor: 20000,
+      status: 'published',
+      source: 'xianyu',
+    });
+
+    // Regression #1: fail closed when pricing repository throws unexpected error
+    const origGetPolicy = runtime.opsRiskPricing.getProductPricingPolicy.bind(runtime.opsRiskPricing);
+    runtime.opsRiskPricing.getProductPricingPolicy = async () => {
+      throw new Error('PRICING_DB_UNAVAILABLE');
+    };
+    await assert.rejects(
+      () => runtime.productRemoteLifecycle.remoteEdit({
+        adminId,
+        productId: prodAfterSales.id,
+        priceMinor: 15000,
+        requestId: 'req-fail-closed',
+        traceId: 'trace-fail-closed',
+      }),
+      /PRICING_DB_UNAVAILABLE/,
+    );
+    runtime.opsRiskPricing.getProductPricingPolicy = origGetPolicy;
+
+    // Regression #4: completed order with active after-sales (refunding) blocks remote deletion
+    await runtime.store.createOrder({
+      adminId,
+      order: {
+        orderNo: 'ORD-AS-001',
+        accountId: acc.id,
+        buyerId: 'buyer-as',
+        itemId: '8800000001',
+        productId: prodAfterSales.id,
+        itemTitle: '售后中商品',
+        amountMinor: 20000,
+        paymentStatus: 'paid',
+        orderStatus: 'completed',
+        deliveryStatus: 'delivered',
+        afterSalesStatus: 'refunding',
+        deliveryType: 'manual',
+      },
+    });
+    await assert.rejects(
+      () => runtime.productRemoteLifecycle.remoteDelete({
+        adminId,
+        productId: prodAfterSales.id,
+        requestId: 'req-as-del',
+        traceId: 'trace-as-del',
+      }),
+      (err: unknown) => Boolean(err && typeof err === 'object' && 'code' in err && (err as { code: string }).code === 'PRODUCT_HAS_ACTIVE_ORDERS'),
+    );
+
+    // Regression #3: active order on page 2 (>100 orders) still blocks remote deletion
+    await runtime.store.createOrder({
+      adminId,
+      order: {
+        orderNo: 'ORD-OLD-OPEN',
+        accountId: acc.id,
+        buyerId: 'buyer-p2',
+        itemId: '8800000002',
+        productId: prodPage2.id,
+        itemTitle: '第二页订单商品',
+        amountMinor: 20000,
+        paymentStatus: 'paid',
+        orderStatus: 'open',
+        deliveryStatus: 'pending',
+        afterSalesStatus: 'none',
+        deliveryType: 'manual',
+        createdAt: '2026-01-01T00:00:00.000Z',
+        updatedAt: '2026-01-01T00:00:00.000Z',
+      },
+    });
+    for (let i = 0; i < 105; i += 1) {
+      const ts = new Date(Date.parse('2026-06-01T00:00:00.000Z') + i * 1000).toISOString();
+      await runtime.store.createOrder({
+        adminId,
+        order: {
+          orderNo: `ORD-FILLER-${i}`,
+          accountId: acc.id,
+          buyerId: 'buyer-filler',
+          itemId: '9999999999',
+          itemTitle: '无关已完成订单',
+          amountMinor: 1000,
+          paymentStatus: 'paid',
+          orderStatus: 'completed',
+          deliveryStatus: 'delivered',
+          afterSalesStatus: 'none',
+          deliveryType: 'manual',
+          createdAt: ts,
+          updatedAt: ts,
+        },
+      });
+    }
+    await assert.rejects(
+      () => runtime.productRemoteLifecycle.remoteDelete({
+        adminId,
+        productId: prodPage2.id,
+        requestId: 'req-p2-del',
+        traceId: 'trace-p2-del',
+      }),
+      (err: unknown) => Boolean(err && typeof err === 'object' && 'code' in err && (err as { code: string }).code === 'PRODUCT_HAS_ACTIVE_ORDERS'),
+    );
+  } finally {
+    await runtime.close();
+  }
+});
